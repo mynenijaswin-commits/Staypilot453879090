@@ -1,0 +1,2351 @@
+import express from 'express';
+import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { GoogleGenAI } from '@google/genai';
+import QRCode from 'qrcode';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+const HOST = '0.0.0.0';
+
+app.disable('x-powered-by');
+
+// Baseline security headers (keep framing allowed for preview embeds; allow same-origin camera for ID capture)
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(self), microphone=(), geolocation=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  next();
+});
+
+// Helper: clamp HTTP status codes and check same-origin on browser state-changing requests
+function safeHttpStatus(status, fallback = 500) {
+  const n = Number(status);
+  return Number.isInteger(n) && n >= 400 && n < 600 ? n : fallback;
+}
+
+function enforceSameOrigin(req, res, next) {
+  if (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS') {
+    return next();
+  }
+  const origin = req.get('origin');
+  if (!origin) return next();
+  const host = (req.get('x-forwarded-host') || req.get('host') || '').split(',')[0].trim().toLowerCase();
+  if (!host) return next();
+  try {
+    const originHost = new URL(origin).host.toLowerCase();
+    if (originHost === host) return next();
+  } catch {
+    // Invalid Origin header falls through to 403
+  }
+  return res.status(403).json({ error: 'Cross-origin request blocked.', code: 'FORBIDDEN_ORIGIN' });
+}
+
+// Lightweight sliding-window rate limiter for AI & plan mutation endpoints
+const apiRateStore = new Map();
+function createRateLimiter({ maxRequests, windowMs, prefix }) {
+  return (req, res, next) => {
+    const auth = req.get('authorization') || '';
+    const keyPart = auth ? auth.slice(-24) : (req.ip || req.socket?.remoteAddress || 'anon');
+    const key = `${prefix}:${keyPart}`;
+    const now = Date.now();
+    const cutoff = now - windowMs;
+    const prev = apiRateStore.get(key) || [];
+    const recent = prev.filter((ts) => ts > cutoff);
+    if (recent.length >= maxRequests) {
+      const retryAfterSec = Math.max(1, Math.ceil((recent[0] + windowMs - now) / 1000));
+      res.setHeader('Retry-After', String(retryAfterSec));
+      return res.status(429).json({
+        error: 'Too many requests in a short window. Please wait a moment and try again.',
+        code: 'RATE_LIMITED',
+      });
+    }
+    recent.push(now);
+    apiRateStore.set(key, recent);
+    if (apiRateStore.size > 5000) {
+      for (const [k, list] of apiRateStore.entries()) {
+        if (!list.length || list[list.length - 1] <= cutoff) {
+          apiRateStore.delete(k);
+        }
+      }
+    }
+    return next();
+  };
+}
+
+const aiRateLimiter = createRateLimiter({ maxRequests: 30, windowMs: 60_000, prefix: 'ai' });
+const planRateLimiter = createRateLimiter({ maxRequests: 15, windowMs: 60_000, prefix: 'plan' });
+
+app.get('/api/health', (_req, res) => {
+  res.json({
+    ok: true,
+    aiConfigured: Boolean((process.env.GEMINI_API_KEY || '').trim()),
+  });
+});
+
+// Fixed Supabase project origin (prevents SSRF)
+const SUPABASE_ORIGIN = 'https://tpvnrvqjuawsmufxxzwk.supabase.co';
+
+function loadSupabasePublishableKey() {
+  if (process.env.SUPABASE_PUBLISHABLE_KEY) {
+    return process.env.SUPABASE_PUBLISHABLE_KEY.trim();
+  }
+  try {
+    const assetsDir = path.join(__dirname, 'assets');
+    const files = fs.readdirSync(assetsDir).filter((f) => f.endsWith('.js'));
+    for (const f of files) {
+      const src = fs.readFileSync(path.join(assetsDir, f), 'utf8');
+      const m = src.match(/sb_publishable_[A-Za-z0-9_-]+/);
+      if (m) return m[0];
+    }
+  } catch {
+    // Ignore read error — auth verification will report unavailable cleanly
+  }
+  return '';
+}
+
+const SUPABASE_PUBLISHABLE_KEY = loadSupabasePublishableKey();
+
+const DEFAULT_AI_MODEL = 'gemini-3.5-flash-lite';
+
+function normalizeThinkingLevel(level) {
+  const raw = String(level || 'low').toLowerCase();
+  if (raw === 'xhigh') return 'high';
+  if (['minimal', 'low', 'medium', 'high'].includes(raw)) return raw;
+  return 'low';
+}
+
+function getGeminiClient() {
+  const apiKey = (process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    maxRetries: 1,
+    httpOptions: {
+      timeout: 30000,
+      headers: { 'User-Agent': 'aistudio-build' },
+    },
+  });
+}
+
+// Monthly AI credit limits & reasoning depth across all 5 StayPilot tiers
+const PLAN_LIMITS = {
+  starter: { name: 'Starter', priceUsd: 0, creditsMonth: 0, thinkingLevel: null, multiProperty: false, statsTier: 0 },
+  professional: { name: 'Professional', priceUsd: 19, creditsMonth: 500, thinkingLevel: 'low', multiProperty: false, statsTier: 1 },
+  enterprise: { name: 'Enterprise', priceUsd: 101, creditsMonth: 5000, thinkingLevel: 'medium', multiProperty: true, statsTier: 2 },
+  scale: { name: 'Chain Scale', priceUsd: 599, creditsMonth: 25000, thinkingLevel: 'high', multiProperty: true, statsTier: 3 },
+  sovereign: { name: 'Global Sovereign', priceUsd: 1999, creditsMonth: 100000, thinkingLevel: 'xhigh', multiProperty: true, statsTier: 4 },
+};
+
+// Progressive floating Help AI chat tiers (scales from free Starter to Global Sovereign)
+const HELP_AI_TIERS = {
+  starter: {
+    key: 'starter',
+    level: 1,
+    label: 'Basic Guide',
+    badge: 'L1',
+    thinkingLevel: 'low',
+    maxHistory: 2,
+    dataGrounding: 'none',
+    dataLabel: 'App Q&A only',
+    dailyLimit: 20,
+    creditCost: 0,
+    capabilities: ['StayPilot navigation & setup help', 'Short step-by-step answers', '20 free help messages/day'],
+    summary: 'Quick StayPilot how-to & setup answers (no live property data).',
+    nextTier: 'Professional',
+  },
+  professional: {
+    key: 'professional',
+    level: 2,
+    label: 'Smart Assistant',
+    badge: 'L2',
+    thinkingLevel: 'low',
+    maxHistory: 6,
+    dataGrounding: 'property',
+    dataLabel: 'Single-property live data',
+    dailyLimit: null,
+    creditCost: 1,
+    capabilities: ['Live single-property metrics', 'Pricing & guest reply help', '6-turn conversation memory'],
+    summary: 'Grounded in your active property revenue, occupancy & tasks.',
+    nextTier: 'Enterprise',
+  },
+  enterprise: {
+    key: 'enterprise',
+    level: 3,
+    label: 'Portfolio Copilot',
+    badge: 'L3',
+    thinkingLevel: 'medium',
+    maxHistory: 10,
+    dataGrounding: 'portfolio',
+    dataLabel: 'Multi-property live data',
+    dailyLimit: null,
+    creditCost: 1,
+    capabilities: ['Full multi-property context', 'Deeper reasoning & SOP drafts', '10-turn conversation memory'],
+    summary: 'Cross-property operational diagnostics, SOPs & deeper reasoning.',
+    nextTier: 'Chain Scale',
+  },
+  scale: {
+    key: 'scale',
+    level: 4,
+    label: 'Forecasting Advisor',
+    badge: 'L4',
+    thinkingLevel: 'high',
+    maxHistory: 14,
+    dataGrounding: 'portfolio_deep',
+    dataLabel: 'Deep portfolio + scenarios',
+    dailyLimit: null,
+    creditCost: 1,
+    capabilities: ['High-depth strategic reasoning', '30/60/90d scenario framing', '14-turn conversation memory'],
+    summary: 'High-depth margin, channel mix & scenario forecasting guidance.',
+    nextTier: 'Global Sovereign',
+  },
+  sovereign: {
+    key: 'sovereign',
+    level: 5,
+    label: 'Boardroom Strategist',
+    badge: 'L5',
+    thinkingLevel: 'xhigh',
+    maxHistory: 20,
+    dataGrounding: 'portfolio_boardroom',
+    dataLabel: 'Full executive intelligence',
+    dailyLimit: null,
+    creditCost: 1,
+    capabilities: ['Maximum xhigh reasoning depth', 'Anomaly & boardroom playbooks', '20-turn conversation memory'],
+    summary: 'Institutional advisor for risk, investor briefs & portfolio strategy.',
+    nextTier: null,
+  },
+};
+
+const RUNTIME_DATA_DIR = path.join(__dirname, '.staypilot-data');
+const USAGE_STATE_FILE = path.join(RUNTIME_DATA_DIR, 'usage-store.json');
+const QR_SECRET_FILE = path.join(RUNTIME_DATA_DIR, 'qr-secret.key');
+
+function ensureRuntimeDataDir() {
+  try {
+    fs.mkdirSync(RUNTIME_DATA_DIR, { recursive: true, mode: 0o700 });
+  } catch {
+    // Non-fatal: falls back to in-memory only if filesystem is read-only
+  }
+}
+
+function loadPersistedUsageState() {
+  const starterMap = new Map();
+  const monthlyMap = new Map();
+  try {
+    if (!fs.existsSync(USAGE_STATE_FILE)) {
+      return { starterMap, monthlyMap };
+    }
+    const raw = JSON.parse(fs.readFileSync(USAGE_STATE_FILE, 'utf8'));
+    const todaySuffix = `:${new Date().toISOString().slice(0, 10)}`;
+    const monthSuffix = `:${new Date().toISOString().slice(0, 7)}`;
+    if (raw && typeof raw.starterDaily === 'object' && raw.starterDaily) {
+      for (const [k, v] of Object.entries(raw.starterDaily)) {
+        const n = Number(v);
+        if (k.endsWith(todaySuffix) && Number.isFinite(n) && n > 0) {
+          starterMap.set(k, Math.floor(n));
+        }
+      }
+    }
+    if (raw && typeof raw.monthlyCredits === 'object' && raw.monthlyCredits) {
+      for (const [k, v] of Object.entries(raw.monthlyCredits)) {
+        const n = Number(v);
+        if (k.endsWith(monthSuffix) && Number.isFinite(n) && n > 0) {
+          monthlyMap.set(k, Math.floor(n));
+        }
+      }
+    }
+  } catch {
+    // Corrupted or unreadable state file falls back to clean maps
+  }
+  return { starterMap, monthlyMap };
+}
+
+const persistedUsage = loadPersistedUsageState();
+const starterHelpUsage = persistedUsage.starterMap;
+const usageStore = persistedUsage.monthlyMap;
+
+let usageSaveTimer = null;
+function scheduleUsageSave() {
+  if (usageSaveTimer) return;
+  usageSaveTimer = setTimeout(() => {
+    usageSaveTimer = null;
+    try {
+      ensureRuntimeDataDir();
+      const todaySuffix = `:${new Date().toISOString().slice(0, 10)}`;
+      const monthSuffix = `:${new Date().toISOString().slice(0, 7)}`;
+      const starterDaily = {};
+      for (const [k, v] of starterHelpUsage.entries()) {
+        if (k.endsWith(todaySuffix)) starterDaily[k] = v;
+        else starterHelpUsage.delete(k);
+      }
+      const monthlyCredits = {};
+      for (const [k, v] of usageStore.entries()) {
+        if (k.endsWith(monthSuffix)) monthlyCredits[k] = v;
+        else usageStore.delete(k);
+      }
+      const tmpFile = `${USAGE_STATE_FILE}.tmp.${process.pid}`;
+      fs.writeFileSync(tmpFile, JSON.stringify({ starterDaily, monthlyCredits }), {
+        encoding: 'utf8',
+        mode: 0o600,
+      });
+      fs.renameSync(tmpFile, USAGE_STATE_FILE);
+    } catch {
+      // Non-fatal: in-memory maps continue working
+    }
+  }, 250);
+  if (typeof usageSaveTimer.unref === 'function') usageSaveTimer.unref();
+}
+
+function getTodayKey(orgId) {
+  return `${orgId}:${new Date().toISOString().slice(0, 10)}`;
+}
+function getStarterHelpUsed(orgId) {
+  return starterHelpUsage.get(getTodayKey(orgId)) || 0;
+}
+function addStarterHelpUsed(orgId) {
+  const key = getTodayKey(orgId);
+  const next = (starterHelpUsage.get(key) || 0) + 1;
+  starterHelpUsage.set(key, next);
+  if (starterHelpUsage.size > 5000) {
+    const todaySuffix = `:${new Date().toISOString().slice(0, 10)}`;
+    for (const k of starterHelpUsage.keys()) {
+      if (!k.endsWith(todaySuffix)) starterHelpUsage.delete(k);
+    }
+  }
+  scheduleUsageSave();
+  return next;
+}
+
+const PREMIUM_PLANS = [
+  {
+    key: 'scale',
+    name: 'Chain Scale',
+    badge: 'Regional Chains & Groups',
+    monthlyPriceUsd: 599,
+    annualPriceUsd: 479,
+    monthlyPriceInr: 49999,
+    aiCreditsMonth: 25000,
+    statsLabel: 'Forecasting & Cohort Analytics',
+    description: 'High-volume revenue command center for hotel chains, resort groups & 25–100+ property operators.',
+    features: [
+      'Everything in Enterprise (unlimited properties, rooms & staff)',
+      '25,000 monthly AI credits with Deep Reasoning priority',
+      '30/60/90-day revenue & occupancy scenario forecasting (Conservative / Base / Upside)',
+      'Booking lead-time distribution & channel commission savings analytics',
+      'Multi-property performance ranking & efficiency scoring',
+      'Automated OTA rate-parity monitoring & group P&L consolidation',
+      'Bi-directional ERP / accounting sync & dedicated webhooks cluster',
+      'Dedicated onboarding engineer & 10-minute priority SLA',
+    ],
+  },
+  {
+    key: 'sovereign',
+    name: 'Global Sovereign',
+    badge: 'Institutional & Luxury Flagships',
+    monthlyPriceUsd: 1999,
+    annualPriceUsd: 1599,
+    monthlyPriceInr: 165999,
+    aiCreditsMonth: 100000,
+    statsLabel: 'Boardroom & Anomaly Intelligence',
+    description: 'Flagship global hospitality suite with boardroom analytics, anomaly detection & dedicated SLA.',
+    features: [
+      'Everything in Chain Scale (25× Enterprise AI headroom)',
+      '100,000 monthly AI credits + custom prompt & policy governance',
+      'Automated Risk & Anomaly Detection Engine (expense spikes, AR, cancellations)',
+      'Executive Portfolio Health Index (0–100 composite score) & concentration risk',
+      'One-click Owner & Investor Boardroom report exports (.md & .csv)',
+      'White-label native guest experience & multi-entity treasury waterfall payouts',
+      'Custom SSO/SAML 2.0, SOC-2 audit log packs & data-residency support',
+      'Dedicated solutions architect & 5-minute 24/7 war-room SLA',
+    ],
+  },
+];
+
+const AI_TOOLS = [
+  {
+    id: 'guest_message',
+    name: 'Guest Message Writer',
+    category: 'guest',
+    minPlan: 'professional',
+    creditCost: 1,
+    description: 'Draft check-in instructions, upsells, and guest recovery messages.',
+    placeholder: 'e.g. Draft warm check-in instructions with early check-in upsell ($25) and Wi-Fi details placeholder.',
+  },
+  {
+    id: 'review_response',
+    name: 'Review & Recovery Responder',
+    category: 'guest',
+    minPlan: 'professional',
+    creditCost: 1,
+    description: 'Craft empathetic, reputation-safe replies to 1★–5★ reviews with win-back hooks.',
+    placeholder: 'e.g. Reply to a 3-star review noting friendly staff but street noise on floor 2. Offer a quiet room upgrade next stay.',
+  },
+  {
+    id: 'marketing_copy',
+    name: 'Listing & Promo Copywriter',
+    category: 'revenue',
+    minPlan: 'professional',
+    creditCost: 1,
+    description: 'Write OTA descriptions, seasonal campaigns, direct-booking emails & social posts.',
+    placeholder: 'e.g. Write a high-converting Instagram caption + email subject line for our 15% off direct mid-week escape.',
+  },
+  {
+    id: 'pricing_tip',
+    name: 'Smart Rate Quick-Tip',
+    category: 'revenue',
+    minPlan: 'professional',
+    creditCost: 1,
+    description: 'Get fast nightly rate recommendations based on occupancy, season, and demand.',
+    placeholder: 'e.g. Weekend coming up with 72% occupancy, local music festival nearby, current ADR $95. Should we raise rates?',
+  },
+  {
+    id: 'ops_digest',
+    name: 'Daily Ops Digest',
+    category: 'ops',
+    minPlan: 'professional',
+    creditCost: 1,
+    description: 'Generate a prioritized shift checklist for front desk, housekeeping, and maintenance.',
+    placeholder: 'e.g. 6 check-ins after 3pm, 2 early checkout requests, Room 204 AC inspection pending, short 1 housekeeper today.',
+  },
+  {
+    id: 'revenue_forecast',
+    name: 'Portfolio Revenue Forecast',
+    category: 'revenue',
+    minPlan: 'enterprise',
+    creditCost: 2,
+    description: 'Multi-property ADR, RevPAR, occupancy & scenario forecasting with strategic levers.',
+    placeholder: 'e.g. Project next 90 days across our properties assuming +8% direct booking shift and shoulder-season weekday dip.',
+  },
+  {
+    id: 'night_audit',
+    name: 'Executive Night-Audit Brief',
+    category: 'strategy',
+    minPlan: 'enterprise',
+    creditCost: 2,
+    description: 'Deep operational & financial briefing with risk flags and investor-ready summary.',
+    placeholder: 'e.g. Summarize portfolio readiness, highlight cancellation/occupancy risks, and draft a concise owner briefing.',
+  },
+  {
+    id: 'sop_builder',
+    name: 'Policy & SOP Builder',
+    category: 'ops',
+    minPlan: 'enterprise',
+    creditCost: 2,
+    description: 'Build complete staff SOPs, SLA escalation matrices, and crisis-response playbooks.',
+    placeholder: 'e.g. Create a standard operating procedure for overbooking recovery, VIP arrivals, and after-hours lockouts.',
+  },
+  {
+    id: 'staff_training',
+    name: 'Staff Training & Quiz Builder',
+    category: 'ops',
+    minPlan: 'enterprise',
+    creditCost: 2,
+    description: 'Create onboarding drills, front-desk upsell scripts, and scenario-based quizzes.',
+    placeholder: 'e.g. Build a 15-minute training guide + 5 quiz questions for new front-desk staff on upselling room upgrades and handling refunds.',
+  },
+  {
+    id: 'boardroom_memo',
+    name: 'Boardroom & Anomaly Memo',
+    category: 'strategy',
+    minPlan: 'scale',
+    creditCost: 3,
+    description: 'Institutional owner memo synthesizing KPIs, anomalies, commission savings & next-quarter plan.',
+    placeholder: 'e.g. Draft a Q1 investor update highlighting margin expansion, OTA commission shift levers, and top 3 risk mitigations.',
+  },
+];
+
+const ALLOWED_TONES = new Set(['professional', 'warm', 'concise', 'executive', 'luxurious']);
+const ALLOWED_INSIGHT_PAGES = new Set([
+  'dashboard',
+  'bookings',
+  'rooms',
+  'guests',
+  'tasks',
+  'finances',
+  'analytics',
+  'marketing',
+  'properties',
+  'billing',
+  'exec_stats',
+]);
+const TOOL_MAP = new Map(AI_TOOLS.map((t) => [t.id, t]));
+
+// Per-org monthly usage store (persisted to local runtime state across restarts)
+function getUsageKey(orgId) {
+  const ym = new Date().toISOString().slice(0, 7);
+  return `${orgId}:${ym}`;
+}
+function getCreditsUsed(orgId) {
+  return usageStore.get(getUsageKey(orgId)) || 0;
+}
+function addCreditsUsed(orgId, amount) {
+  const ym = new Date().toISOString().slice(0, 7);
+  const k = `${orgId}:${ym}`;
+  const next = (usageStore.get(k) || 0) + amount;
+  usageStore.set(k, next);
+  if (usageStore.size > 5000) {
+    const suffix = `:${ym}`;
+    for (const key of usageStore.keys()) {
+      if (!key.endsWith(suffix)) usageStore.delete(key);
+    }
+  }
+  scheduleUsageSave();
+  return next;
+}
+
+function assertSafeUpstreamPath(pathname) {
+  if (typeof pathname !== 'string' || !pathname.startsWith('/') || pathname.startsWith('//')) {
+    const err = new Error('Invalid upstream request path.');
+    err.status = 400;
+    throw err;
+  }
+}
+
+async function supabaseFetch(pathname, accessToken) {
+  assertSafeUpstreamPath(pathname);
+  const url = `${SUPABASE_ORIGIN}${pathname}`;
+  const res = await fetch(url, {
+    method: 'GET',
+    signal: AbortSignal.timeout(10000),
+    headers: {
+      apikey: SUPABASE_PUBLISHABLE_KEY,
+      Authorization: `Bearer ${accessToken}`,
+      Accept: 'application/json',
+    },
+  });
+  if (!res.ok) {
+    const err = new Error(
+      res.status === 401 || res.status === 403
+        ? 'Session expired or access denied.'
+        : `Account service request failed (${res.status}).`
+    );
+    err.status = safeHttpStatus(res.status, 502);
+    throw err;
+  }
+  return res.json();
+}
+
+async function supabasePatch(pathname, accessToken, body) {
+  assertSafeUpstreamPath(pathname);
+  const url = `${SUPABASE_ORIGIN}${pathname}`;
+  const res = await fetch(url, {
+    method: 'PATCH',
+    signal: AbortSignal.timeout(10000),
+    headers: {
+      apikey: SUPABASE_PUBLISHABLE_KEY,
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json',
+      Prefer: 'return=representation',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const err = new Error(
+      res.status === 401 || res.status === 403
+        ? 'You do not have permission to make this change.'
+        : 'Could not save the update right now. Please try again.'
+    );
+    err.status = safeHttpStatus(res.status, 502);
+    throw err;
+  }
+  return res.json();
+}
+
+function extractBearerToken(req) {
+  const header = req.get('authorization') || '';
+  const m = header.match(/^Bearer\s+(.+)$/i);
+  return m ? m[1].trim() : '';
+}
+
+async function resolveCallerContext(req) {
+  const token = extractBearerToken(req);
+  if (!token) {
+    const err = new Error('Please sign in to continue.');
+    err.status = 401;
+    err.code = 'UNAUTHORIZED';
+    throw err;
+  }
+  if (!SUPABASE_PUBLISHABLE_KEY) {
+    const err = new Error('Account verification service is unavailable.');
+    err.status = 503;
+    err.code = 'AUTH_UNAVAILABLE';
+    throw err;
+  }
+
+  let user;
+  try {
+    user = await supabaseFetch('/auth/v1/user', token);
+  } catch (e) {
+    const err = new Error('Your session expired. Please sign in again.');
+    err.status = 401;
+    err.code = 'SESSION_EXPIRED';
+    throw err;
+  }
+
+  const userId = user?.id;
+  if (!userId) {
+    const err = new Error('Invalid user session.');
+    err.status = 401;
+    err.code = 'UNAUTHORIZED';
+    throw err;
+  }
+
+  const profiles = await supabaseFetch(
+    `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=id,organization_id,full_name`,
+    token
+  ).catch(() => []);
+  const profile = Array.isArray(profiles) ? profiles[0] : null;
+
+  let org = null;
+  if (profile?.organization_id) {
+    const orgs = await supabaseFetch(
+      `/rest/v1/organizations?id=eq.${encodeURIComponent(profile.organization_id)}&select=id,name,plan_key,owner_id`,
+      token
+    ).catch(() => []);
+    org = Array.isArray(orgs) ? orgs[0] : null;
+  }
+  if (!org) {
+    const owned = await supabaseFetch(
+      `/rest/v1/organizations?owner_id=eq.${encodeURIComponent(userId)}&select=id,name,plan_key,owner_id&limit=1`,
+      token
+    ).catch(() => []);
+    org = Array.isArray(owned) ? owned[0] : null;
+  }
+
+  const rawPlan = String(org?.plan_key || 'starter').toLowerCase();
+  const planKey = Object.prototype.hasOwnProperty.call(PLAN_LIMITS, rawPlan) ? rawPlan : 'starter';
+  const orgId = org?.id || `user:${userId}`;
+
+  return {
+    token,
+    userId,
+    orgId,
+    orgName: org?.name || 'Your Organization',
+    isOwner: Boolean(org && org.owner_id && org.owner_id === userId),
+    planKey,
+    limits: PLAN_LIMITS[planKey],
+  };
+}
+
+function summarizeStatusCounts(items) {
+  const counts = {};
+  if (!Array.isArray(items)) return counts;
+  for (const item of items) {
+    const key = String(item?.status || 'unknown').toLowerCase();
+    counts[key] = (counts[key] || 0) + 1;
+  }
+  return counts;
+}
+
+async function fetchOperationalSnapshot(ctx, preferredPropertyName) {
+  if (!ctx.orgId || ctx.orgId.startsWith('user:')) return null;
+  const encodedOrg = encodeURIComponent(ctx.orgId);
+
+  const [properties, rooms, bookings, staff, expenses, tasks, maintenance] = await Promise.all([
+    supabaseFetch(`/rest/v1/properties?organization_id=eq.${encodedOrg}&select=id,name,property_type,city,country,currency`, ctx.token).catch(() => []),
+    supabaseFetch(`/rest/v1/rooms?organization_id=eq.${encodedOrg}&select=id,property_id,status`, ctx.token).catch(() => []),
+    supabaseFetch(`/rest/v1/bookings?organization_id=eq.${encodedOrg}&select=id,property_id,status,nights,total_price,paid_amount,source,check_in_date`, ctx.token).catch(() => []),
+    supabaseFetch(`/rest/v1/staff?organization_id=eq.${encodedOrg}&select=id,property_id`, ctx.token).catch(() => []),
+    supabaseFetch(`/rest/v1/expenses?organization_id=eq.${encodedOrg}&select=id,property_id,category_name,amount`, ctx.token).catch(() => []),
+    supabaseFetch(`/rest/v1/tasks?organization_id=eq.${encodedOrg}&select=id,property_id,status,priority`, ctx.token).catch(() => []),
+    supabaseFetch(`/rest/v1/maintenance_requests?organization_id=eq.${encodedOrg}&select=id,property_id,status,priority`, ctx.token).catch(() => []),
+  ]);
+
+  const props = Array.isArray(properties) ? properties : [];
+  if (!props.length) return { propertyCount: 0, summary: 'No properties added yet.' };
+
+  const calcMetrics = (rList, bList, eList, tList, mList) => {
+    const active = bList.filter((b) => !['cancelled', 'no_show'].includes(String(b.status || '').toLowerCase()));
+    const cancelled = bList.length - active.length;
+    const grossRev = active.reduce((s, b) => s + (Number(b.total_price) || 0), 0);
+    const collected = active.reduce((s, b) => s + (Number(b.paid_amount) || 0), 0);
+    const totalNights = active.reduce((s, b) => s + Math.max(1, Number(b.nights) || 1), 0);
+    const totalExp = eList.reduce((s, e) => s + (Number(e.amount) || 0), 0);
+    const roomDays = Math.max(1, rList.length * 30);
+    const occPct = Math.min(100, Math.round((totalNights / roomDays) * 100));
+    const adr = totalNights > 0 ? Math.round((grossRev / totalNights) * 100) / 100 : 0;
+    const revpar = Math.round((grossRev / roomDays) * 100) / 100;
+    const openTasks = tList.filter((t) => String(t.status || '').toLowerCase() !== 'completed').length;
+    const openMaint = mList.filter((m) => String(m.status || '').toLowerCase() !== 'resolved').length;
+    const channels = {};
+    for (const b of active) {
+      const ch = String(b.source || 'direct').toLowerCase();
+      channels[ch] = (channels[ch] || 0) + 1;
+    }
+    return {
+      activeCount: active.length,
+      cancelled,
+      grossRev: Math.round(grossRev * 100) / 100,
+      collected: Math.round(collected * 100) / 100,
+      balanceDue: Math.max(0, Math.round((grossRev - collected) * 100) / 100),
+      totalExp: Math.round(totalExp * 100) / 100,
+      netProfit: Math.round((grossRev - totalExp) * 100) / 100,
+      totalNights,
+      occPct,
+      adr,
+      revpar,
+      openTasks,
+      openMaint,
+      channels,
+    };
+  };
+
+  const allRooms = Array.isArray(rooms) ? rooms : [];
+  const allBookings = Array.isArray(bookings) ? bookings : [];
+  const allStaff = Array.isArray(staff) ? staff : [];
+  const allExpenses = Array.isArray(expenses) ? expenses : [];
+  const allTasks = Array.isArray(tasks) ? tasks : [];
+  const allMaint = Array.isArray(maintenance) ? maintenance : [];
+
+  if (!ctx.limits.multiProperty) {
+    const chosen =
+      (preferredPropertyName && props.find((p) => p.name?.toLowerCase() === preferredPropertyName.toLowerCase())) ||
+      props[0];
+    const pRooms = allRooms.filter((r) => r.property_id === chosen.id);
+    const pBookings = allBookings.filter((b) => b.property_id === chosen.id);
+    const pStaff = allStaff.filter((s) => s.property_id === chosen.id);
+    const pExp = allExpenses.filter((e) => e.property_id === chosen.id);
+    const pTasks = allTasks.filter((t) => t.property_id === chosen.id);
+    const pMaint = allMaint.filter((m) => m.property_id === chosen.id);
+    const m = calcMetrics(pRooms, pBookings, pExp, pTasks, pMaint);
+    const cur = chosen.currency || 'USD';
+    return {
+      propertyCount: 1,
+      summary: [
+        `Scope: Single property (${ctx.limits.name} plan)`,
+        `Property: ${chosen.name || 'Unnamed'} (${chosen.property_type || 'accommodation'}, ${chosen.city || 'N/A'} ${chosen.country || ''}, ${cur})`,
+        `Rooms: ${pRooms.length} total | Statuses: ${JSON.stringify(summarizeStatusCounts(pRooms))}`,
+        `Bookings: ${pBookings.length} total (${m.activeCount} active, ${m.cancelled} cancelled) | Channels: ${JSON.stringify(m.channels)}`,
+        `Financials (${cur}): Gross ${m.grossRev}, Collected ${m.collected}, Balance Due ${m.balanceDue}, Expenses ${m.totalExp}, Net ${m.netProfit}`,
+        `KPIs: Occupancy ~${m.occPct}%, ADR ${cur} ${m.adr}, RevPAR ${cur} ${m.revpar}, Booked Nights ${m.totalNights}`,
+        `Operations: ${pStaff.length} staff, ${m.openTasks} open tasks, ${m.openMaint} open maintenance issues`,
+      ].join('\n'),
+    };
+  }
+
+  const mAll = calcMetrics(allRooms, allBookings, allExpenses, allTasks, allMaint);
+  const baseCur = props[0]?.currency || 'USD';
+  const lines = [
+    `Scope: Full Multi-Property Portfolio (${props.length} properties, ${ctx.limits.name} plan)`,
+    `Portfolio Rooms: ${allRooms.length} | Statuses: ${JSON.stringify(summarizeStatusCounts(allRooms))}`,
+    `Portfolio Bookings: ${allBookings.length} (${mAll.activeCount} active, ${mAll.cancelled} cancelled) | Channels: ${JSON.stringify(mAll.channels)}`,
+    `Portfolio Financials (${baseCur}): Gross ${mAll.grossRev}, Collected ${mAll.collected}, Balance Due ${mAll.balanceDue}, Expenses ${mAll.totalExp}, Net ${mAll.netProfit}`,
+    `Portfolio KPIs: Occupancy ~${mAll.occPct}%, ADR ${baseCur} ${mAll.adr}, RevPAR ${baseCur} ${mAll.revpar}`,
+    `Portfolio Ops: ${allStaff.length} staff, ${mAll.openTasks} open tasks, ${mAll.openMaint} open maintenance issues`,
+    'Per-property breakdown:',
+  ];
+
+  for (const p of props.slice(0, 20)) {
+    const pRooms = allRooms.filter((r) => r.property_id === p.id);
+    const pBookings = allBookings.filter((b) => b.property_id === p.id);
+    const pExp = allExpenses.filter((e) => e.property_id === p.id);
+    const pTasks = allTasks.filter((t) => t.property_id === p.id);
+    const pMaint = allMaint.filter((m) => m.property_id === p.id);
+    const mp = calcMetrics(pRooms, pBookings, pExp, pTasks, pMaint);
+    lines.push(
+      `- ${p.name || 'Unnamed'} (${p.property_type || 'accommodation'}, ${p.city || 'N/A'}, ${p.currency || 'USD'}): ${pRooms.length} rooms, ${mp.activeCount} active bookings, rev ${mp.grossRev}, exp ${mp.totalExp}, net ${mp.netProfit}, occ ~${mp.occPct}%, ${mp.openTasks} open tasks, ${mp.openMaint} open maint`
+    );
+  }
+
+  return {
+    propertyCount: props.length,
+    summary: lines.join('\n'),
+  };
+}
+
+function buildSystemInstruction(tool, planKey, tone, customInstructions) {
+  const isDeep = planKey === 'enterprise' || planKey === 'scale' || planKey === 'sovereign';
+  const tierLabel = PLAN_LIMITS[planKey]?.name || 'Professional';
+  const base = [
+    'You are StayPilot AI Copilot, an expert hospitality operations and revenue strategist built into StayPilot.',
+    `Tone: ${tone}.`,
+    'Use clear plain text with concise headings (##) and bullet points (-) — no raw HTML or code fences.',
+    'Do not fabricate specific historical numbers not provided in the operational snapshot; clearly label any projections as illustrative scenarios.',
+    'Never ask the user for API keys or technical credentials.',
+  ];
+
+  if (planKey === 'sovereign') {
+    base.push(
+      `Tier: ${tierLabel} Edition (Boardroom & Global Executive Reasoning Mode).`,
+      'Deliver institutional boardroom-grade analysis covering: (1) Executive Thesis & Portfolio Risk Matrix, (2) Quantified Financial & Margin Levers, (3) Multi-Region Scenario Comparison (Conservative / Base / Upside), (4) Governance, SLA & Escalation Playbook with exact owners, and (5) Investor-ready takeaway summary.'
+    );
+  } else if (planKey === 'scale') {
+    base.push(
+      `Tier: ${tierLabel} Edition (Multi-Property Growth & Cohort Reasoning Mode).`,
+      'Deliver regional-chain grade analysis covering: (1) Cross-Property Insights & Bottlenecks, (2) 30/60/90-Day Forecast Scenarios (Conservative / Base / Upside), (3) Channel & Commission Optimization Levers, and (4) Prioritized Execution Roadmap with owners and KPIs.'
+    );
+  } else if (isDeep) {
+    base.push(
+      `Tier: ${tierLabel} Edition (Deep Reasoning Mode).`,
+      'Provide thorough, executive-grade analysis covering: (1) Key Insights & Risks, (2) Actionable Prioritized Plan with owners/timelines, (3) Measurable KPIs or Scenario Comparison (Conservative / Base / Upside when relevant), and (4) Concrete templates or scripts ready to deploy across multiple properties.'
+    );
+  } else {
+    base.push(
+      'Tier: Professional Edition (Fast Mode).',
+      'Provide a focused, practical, ready-to-use answer (roughly 150–260 words) for a single property operator.'
+    );
+  }
+
+  const toolFocus = {
+    guest_message: 'Focus on drafting polished, empathetic guest-facing communication ready to copy and send immediately.',
+    review_response: 'Focus on an empathetic, reputation-protecting review reply acknowledging specifics and encouraging a direct return stay.',
+    marketing_copy: 'Focus on conversion-oriented hospitality marketing copy with punchy headlines, benefits, and a direct-booking CTA.',
+    pricing_tip: 'Focus on concrete nightly pricing direction, length-of-stay rules, and direct-booking incentives grounded in the live KPIs.',
+    ops_digest: 'Focus on a clear, ordered shift checklist with front-desk, housekeeping, and maintenance priorities.',
+    revenue_forecast: 'Focus on a 30/60/90-day multi-property occupancy, ADR, RevPAR, and direct-channel shift scenario table.',
+    night_audit: 'Focus on an executive owner briefing highlighting portfolio utilization, anomaly/risk flags, and margin actions.',
+    sop_builder: 'Focus on a structured, deployable Standard Operating Procedure with triggers, step-by-step roles, SLAs, and escalation paths.',
+    staff_training: 'Focus on a practical staff onboarding module including key talking points, role-play scripts, and a short multiple-choice quiz with answers.',
+    boardroom_memo: 'Focus on an institutional boardroom memo with executive thesis, KPI table, anomaly/risk commentary, commission savings levers, and next-quarter priorities.',
+  };
+  base.push(toolFocus[tool.id] || '');
+
+  if (isDeep && customInstructions) {
+    base.push(`Organization brand/policy instructions: ${customInstructions}`);
+  }
+
+  return base.filter(Boolean).join('\n');
+}
+
+function classifyGeminiError(err) {
+  const msg = String(err?.message || 'AI request failed.');
+  const name = String(err?.name || '');
+  const status = Number(err?.status || err?.code) || 500;
+  console.error('[AI Error]', status, name, msg.slice(0, 240));
+  if (/APIConnectionTimeoutError|TimeoutError|timed out/i.test(`${name} ${msg}`)) {
+    return { status: 504, message: 'The AI service took too long to respond. Please try again.' };
+  }
+  if (/API_KEY_INVALID|API key not valid/i.test(msg) || (status === 400 && /key/i.test(msg))) {
+    return { status: 400, message: 'The configured Gemini API key is invalid. Please check GEMINI_API_KEY in Settings > Secrets.' };
+  }
+  if (/PERMISSION_DENIED/i.test(msg) || status === 403) {
+    return { status: 403, message: 'Permission denied by the Gemini API. Please check GEMINI_API_KEY in Settings > Secrets.' };
+  }
+  if (/RESOURCE_EXHAUSTED|quota|rate limit/i.test(msg) || status === 429) {
+    return { status: 429, message: 'Free-tier AI rate limit reached. Please wait a moment and try again.' };
+  }
+  return { status: status >= 400 && status < 600 ? status : 500, message: 'AI Copilot could not complete the request. Please try again.' };
+}
+
+// ---------- AI Copilot API Routes ----------
+app.use('/api/ai', enforceSameOrigin, aiRateLimiter, express.json({ limit: '128kb' }));
+
+app.get('/api/ai/status', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const aiConfigured = Boolean((process.env.GEMINI_API_KEY || '').trim());
+  try {
+    const ctx = await resolveCallerContext(req);
+    const creditsUsed = getCreditsUsed(ctx.orgId);
+    const creditsLimit = ctx.limits.creditsMonth;
+    let propertyCount = 0;
+    try {
+      const snap = await fetchOperationalSnapshot(ctx, '');
+      propertyCount = snap?.propertyCount || 0;
+    } catch {
+      propertyCount = 0;
+    }
+    return res.json({
+      authenticated: true,
+      aiConfigured,
+      orgName: ctx.orgName,
+      planKey: ctx.planKey,
+      planName: ctx.limits.name,
+      statsTier: ctx.limits.statsTier,
+      modelLabel: ctx.limits.multiProperty ? `Gemini Flash Lite · ${ctx.limits.name} Deep` : ctx.planKey === 'professional' ? 'Gemini Flash Lite · Fast' : null,
+      multiPropertyContext: ctx.limits.multiProperty,
+      propertyCount,
+      creditsLimit,
+      creditsUsed,
+      creditsRemaining: Math.max(0, creditsLimit - creditsUsed),
+      helpAi: {
+        ...HELP_AI_TIERS[ctx.planKey],
+        dailyUsed: ctx.planKey === 'starter' ? getStarterHelpUsed(ctx.orgId) : null,
+        dailyRemaining: ctx.planKey === 'starter' ? Math.max(0, HELP_AI_TIERS.starter.dailyLimit - getStarterHelpUsed(ctx.orgId)) : null,
+      },
+      helpAiTiers: HELP_AI_TIERS,
+      tools: AI_TOOLS,
+      premiumPlans: PREMIUM_PLANS,
+    });
+  } catch (err) {
+    return res.status(err.status || 401).json({
+      authenticated: false,
+      aiConfigured,
+      error: err.message,
+      code: err.code || 'UNAUTHORIZED',
+      helpAiTiers: HELP_AI_TIERS,
+      tools: AI_TOOLS,
+      premiumPlans: PREMIUM_PLANS,
+    });
+  }
+});
+
+app.post('/api/ai/copilot', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+
+    // Server-side plan check: paid plans only
+    if (ctx.planKey === 'starter') {
+      return res.status(403).json({
+        code: 'PLAN_REQUIRED',
+        requiredPlan: 'professional',
+        error: 'AI Copilot is available on Professional, Enterprise, Chain Scale, and Global Sovereign plans. Upgrade in Billing to unlock it.',
+      });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const toolId = String(body.tool || '').trim();
+    const tool = TOOL_MAP.get(toolId);
+    if (!tool) {
+      return res.status(400).json({ error: 'Please select a valid AI tool.' });
+    }
+
+    // Server-side tier checks (Enterprise+ and Chain Scale+)
+    const hasDeepTier = ctx.limits.statsTier >= 2;
+    const hasScaleTier = ctx.limits.statsTier >= 3;
+    if (tool.minPlan === 'scale' && !hasScaleTier) {
+      return res.status(403).json({
+        code: 'SCALE_REQUIRED',
+        requiredPlan: 'scale',
+        error: `${tool.name} requires Chain Scale or Global Sovereign.`,
+      });
+    }
+    if (tool.minPlan === 'enterprise' && !hasDeepTier) {
+      return res.status(403).json({
+        code: 'ENTERPRISE_REQUIRED',
+        requiredPlan: 'enterprise',
+        error: `${tool.name} requires Enterprise, Chain Scale, or Global Sovereign.`,
+      });
+    }
+
+    const promptText = String(body.prompt || '').trim();
+    if (!promptText) {
+      return res.status(400).json({ error: 'Please enter a short request or scenario first.' });
+    }
+    if (promptText.length > 3000) {
+      return res.status(400).json({ error: 'Please keep your request under 3,000 characters.' });
+    }
+
+    const rawTone = String(body.tone || (hasDeepTier ? 'executive' : 'professional')).toLowerCase();
+    const tone = ALLOWED_TONES.has(rawTone) ? rawTone : 'professional';
+    const propertyName = String(body.propertyName || '').trim().slice(0, 120);
+    const customInstructions = hasDeepTier
+      ? String(body.customInstructions || '').trim().slice(0, 1000)
+      : '';
+
+    const used = getCreditsUsed(ctx.orgId);
+    if (used + tool.creditCost > ctx.limits.creditsMonth) {
+      return res.status(429).json({
+        code: 'CREDITS_EXHAUSTED',
+        error: `You have reached your ${ctx.limits.name} monthly allowance (${ctx.limits.creditsMonth} credits). Upgrade for higher limits.`,
+      });
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        code: 'AI_NOT_CONFIGURED',
+        error: 'AI Copilot is not configured yet. Please set GEMINI_API_KEY in Settings > Secrets.',
+      });
+    }
+
+    const snapshot = await fetchOperationalSnapshot(ctx, propertyName).catch(() => null);
+    const userMessage = [
+      `Tool: ${tool.name}`,
+      `Organization: ${ctx.orgName}`,
+      snapshot?.summary ? `\nLive Operational Snapshot:\n${snapshot.summary}` : '',
+      `\nUser Request:\n${promptText}`,
+    ]
+      .filter(Boolean)
+      .join('\n');
+
+    const interaction = await ai.interactions.create({
+      model: DEFAULT_AI_MODEL,
+      input: userMessage,
+      system_instruction: buildSystemInstruction(tool, ctx.planKey, tone, customInstructions),
+      generation_config: {
+        thinking_level: normalizeThinkingLevel(ctx.limits.thinkingLevel),
+      },
+      store: false,
+    });
+
+    const output = (interaction.output_text || '').trim();
+    if (!output) {
+      return res.status(502).json({
+        error: 'The AI returned an empty response. Please rephrase your request and try again.',
+      });
+    }
+
+    const nextUsed = addCreditsUsed(ctx.orgId, tool.creditCost);
+
+    return res.json({
+      tool: tool.id,
+      toolName: tool.name,
+      planKey: ctx.planKey,
+      planName: ctx.limits.name,
+      reasoningDepth: ctx.limits.thinkingLevel,
+      multiPropertyContext: ctx.limits.multiProperty,
+      output,
+      creditsCharged: tool.creditCost,
+      creditsUsed: nextUsed,
+      creditsLimit: ctx.limits.creditsMonth,
+      creditsRemaining: Math.max(0, ctx.limits.creditsMonth - nextUsed),
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    if (err.code === 'UNAUTHORIZED' || err.code === 'SESSION_EXPIRED' || err.code === 'AUTH_UNAVAILABLE') {
+      return res.status(err.status || 401).json({ error: err.message, code: err.code });
+    }
+    const mapped = classifyGeminiError(err);
+    return res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
+// Multi-turn conversational AI strategist (stateless step replay, store: false)
+app.post('/api/ai/chat', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+    if (ctx.planKey === 'starter') {
+      return res.status(403).json({
+        code: 'PLAN_REQUIRED',
+        requiredPlan: 'professional',
+        error: 'Ask StayPilot AI Chat is available on paid plans. Upgrade in Billing to unlock it.',
+      });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const message = String(body.message || '').trim();
+    if (!message) {
+      return res.status(400).json({ error: 'Please type a question first.' });
+    }
+    if (message.length > 2000) {
+      return res.status(400).json({ error: 'Please keep each message under 2,000 characters.' });
+    }
+
+    const rawPage = String(body.pageContext || 'dashboard').toLowerCase().replace(/[^a-z_]/g, '');
+    const pageContext = ALLOWED_INSIGHT_PAGES.has(rawPage) ? rawPage : 'dashboard';
+    const propertyName = String(body.propertyName || '').trim().slice(0, 120);
+
+    const creditCost = 1;
+    const used = getCreditsUsed(ctx.orgId);
+    if (used + creditCost > ctx.limits.creditsMonth) {
+      return res.status(429).json({
+        code: 'CREDITS_EXHAUSTED',
+        error: `You have reached your ${ctx.limits.name} monthly AI allowance (${ctx.limits.creditsMonth} credits).`,
+      });
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        code: 'AI_NOT_CONFIGURED',
+        error: 'AI service is not configured yet. Please set GEMINI_API_KEY in Settings > Secrets.',
+      });
+    }
+
+    const snapshot = await fetchOperationalSnapshot(ctx, propertyName).catch(() => null);
+    const rawHistory = Array.isArray(body.history) ? body.history.slice(-10) : [];
+    const inputSteps = [];
+    for (const turn of rawHistory) {
+      const role = turn?.role === 'assistant' ? 'assistant' : turn?.role === 'user' ? 'user' : null;
+      const text = String(turn?.text || '').trim().slice(0, 1500);
+      if (!role || !text) continue;
+      if (role === 'user') {
+        inputSteps.push({ type: 'user_input', content: [{ type: 'text', text }] });
+      } else {
+        inputSteps.push({ type: 'model_output', content: [{ type: 'text', text }] });
+      }
+    }
+    inputSteps.push({ type: 'user_input', content: [{ type: 'text', text: message }] });
+
+    const sysLines = [
+      `You are StayPilot AI, an embedded hospitality copilot chatting with a user on the "${pageContext}" page of StayPilot.`,
+      `Organization: ${ctx.orgName} | Plan: ${ctx.limits.name} (reasoning level: ${ctx.limits.thinkingLevel}).`,
+      'Ground every answer in the live operational snapshot below when relevant. Never fabricate historical metrics that are not present; label estimates clearly as illustrative.',
+      'Use clean plain text with short headings (##) and bullets (-) when helpful. No raw HTML or code fences.',
+      'Never ask for API keys or credentials.',
+      snapshot?.summary ? `\nLive Operational Snapshot:\n${snapshot.summary}` : '',
+    ].filter(Boolean);
+
+    const interaction = await ai.interactions.create({
+      model: DEFAULT_AI_MODEL,
+      input: inputSteps,
+      system_instruction: sysLines.join('\n'),
+      generation_config: {
+        thinking_level: normalizeThinkingLevel(ctx.limits.thinkingLevel),
+      },
+      store: false,
+    });
+
+    const reply = (interaction.output_text || '').trim();
+    if (!reply) {
+      return res.status(502).json({ error: 'The AI returned an empty reply. Please try again.' });
+    }
+
+    const nextUsed = addCreditsUsed(ctx.orgId, creditCost);
+    return res.json({
+      reply,
+      planKey: ctx.planKey,
+      planName: ctx.limits.name,
+      reasoningDepth: ctx.limits.thinkingLevel,
+      creditsCharged: creditCost,
+      creditsUsed: nextUsed,
+      creditsLimit: ctx.limits.creditsMonth,
+      creditsRemaining: Math.max(0, ctx.limits.creditsMonth - nextUsed),
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    if (err.code === 'UNAUTHORIZED' || err.code === 'SESSION_EXPIRED' || err.code === 'AUTH_UNAVAILABLE') {
+      return res.status(err.status || 401).json({ error: err.message, code: err.code });
+    }
+    const mapped = classifyGeminiError(err);
+    return res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
+// Progressive floating Help AI side-panel chat (available on all plans, advances sharply per tier)
+app.post('/api/ai/help-chat', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+    const tier = HELP_AI_TIERS[ctx.planKey] || HELP_AI_TIERS.starter;
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const message = String(body.message || '').trim();
+    if (!message) {
+      return res.status(400).json({ error: 'Please type a question first.' });
+    }
+    if (message.length > 2000) {
+      return res.status(400).json({ error: 'Please keep your message under 2,000 characters.' });
+    }
+
+    const rawPage = String(body.pageContext || 'dashboard').toLowerCase().replace(/[^a-z_]/g, '');
+    const pageContext = ALLOWED_INSIGHT_PAGES.has(rawPage) ? rawPage : 'dashboard';
+    const propertyName = String(body.propertyName || '').trim().slice(0, 120);
+
+    const isStarter = ctx.planKey === 'starter';
+    if (isStarter) {
+      const usedToday = getStarterHelpUsed(ctx.orgId);
+      if (usedToday >= tier.dailyLimit) {
+        return res.status(429).json({
+          code: 'HELP_LIMIT_REACHED',
+          error: `You have used all ${tier.dailyLimit} free Starter Help AI messages today. Upgrade to Professional for live-data AI chat and higher limits.`,
+        });
+      }
+    } else {
+      const used = getCreditsUsed(ctx.orgId);
+      if (used + tier.creditCost > ctx.limits.creditsMonth) {
+        return res.status(429).json({
+          code: 'CREDITS_EXHAUSTED',
+          error: `You have reached your ${ctx.limits.name} monthly AI allowance (${ctx.limits.creditsMonth} credits).`,
+        });
+      }
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        code: 'AI_NOT_CONFIGURED',
+        error: 'AI service is not configured yet. Please set GEMINI_API_KEY in Settings > Secrets.',
+      });
+    }
+
+    const snapshot = isStarter ? null : await fetchOperationalSnapshot(ctx, propertyName).catch(() => null);
+    const rawHistory = Array.isArray(body.history) ? body.history.slice(-tier.maxHistory) : [];
+    const inputSteps = [];
+    for (const turn of rawHistory) {
+      const role = turn?.role === 'assistant' ? 'assistant' : turn?.role === 'user' ? 'user' : null;
+      const text = String(turn?.text || '').trim().slice(0, isStarter ? 600 : 1500);
+      if (!role || !text) continue;
+      if (role === 'user') {
+        inputSteps.push({ type: 'user_input', content: [{ type: 'text', text }] });
+      } else {
+        inputSteps.push({ type: 'model_output', content: [{ type: 'text', text }] });
+      }
+    }
+    inputSteps.push({ type: 'user_input', content: [{ type: 'text', text: message }] });
+
+    const tierGuidance = {
+      starter:
+        'You are on Level 1 (Starter Basic Guide). Keep replies concise (2-5 short sentences or a tiny bullet list). Answer StayPilot how-to, navigation, setup, booking, room, guest, and billing questions accurately. You do NOT have access to live property numbers—if the user asks for live metrics, pricing forecasts, multi-property comparisons, or boardroom memos, briefly say you can explain the steps here and mention that upgrading to Professional or higher unlocks live-data AI analysis.',
+      professional:
+        'You are on Level 2 (Professional Smart Assistant). You have live single-property metrics below. Give practical, crisp hospitality advice for front desk, pricing, guest messaging, and daily tasks. Use clean bullets when helpful. Never fabricate missing historical numbers.',
+      enterprise:
+        'You are on Level 3 (Enterprise Portfolio Copilot). You have full multi-property operational metrics below. Provide deeper diagnostic reasoning, cross-property bottleneck checks, SOP/policy recommendations, and prioritized action steps. Never fabricate missing historical numbers.',
+      scale:
+        'You are on Level 4 (Chain Scale Forecasting Advisor). You have full multi-property live data below. Think deeply and structure answers with executive clarity: key metric signal, Conservative / Base / Upside framing when forecasting, channel commission & margin levers, and prioritized next steps with clear target KPIs. Label estimates clearly as illustrative.',
+      sovereign:
+        'You are on Level 5 (Global Sovereign Boardroom Strategist). Operate at maximum analytical depth across the entire portfolio. Synthesize financial health, margin risk, channel concentration, operational anomalies, and investor-grade recommendations with a concise Executive Verdict, Quantified Levers, Risk Watchlist, and 30-day Action Playbook. Never fabricate historical metrics not in the snapshot; label projections as illustrative.',
+    }[ctx.planKey];
+
+    const sysLines = [
+      `You are StayPilot Help AI, sitting inside the quick-chat side panel while the user views the "${pageContext}" page.`,
+      `Organization: ${ctx.orgName} | Plan: ${ctx.limits.name} | Assistant Tier: Level ${tier.level}/5 (${tier.label}).`,
+      tierGuidance,
+      'Format using clean plain text with short headings (##) and bullets (-) only when helpful. No raw HTML, no code blocks.',
+      'Never ask users for API keys, passwords, or private credentials.',
+      snapshot?.summary ? `\nLive Operational Snapshot:\n${snapshot.summary}` : '',
+    ].filter(Boolean);
+
+    const interaction = await ai.interactions.create({
+      model: DEFAULT_AI_MODEL,
+      input: inputSteps,
+      system_instruction: sysLines.join('\n'),
+      generation_config: {
+        thinking_level: normalizeThinkingLevel(tier.thinkingLevel),
+      },
+      store: false,
+    });
+
+    const reply = (interaction.output_text || '').trim();
+    if (!reply) {
+      return res.status(502).json({ error: 'The Help AI returned an empty reply. Please try again.' });
+    }
+
+    if (isStarter) {
+      const nextDaily = addStarterHelpUsed(ctx.orgId);
+      return res.json({
+        reply,
+        planKey: ctx.planKey,
+        planName: ctx.limits.name,
+        helpTier: tier,
+        thinkingLevel: tier.thinkingLevel,
+        dailyUsed: nextDaily,
+        dailyLimit: tier.dailyLimit,
+        dailyRemaining: Math.max(0, tier.dailyLimit - nextDaily),
+      });
+    }
+
+    const nextUsed = addCreditsUsed(ctx.orgId, tier.creditCost);
+    return res.json({
+      reply,
+      planKey: ctx.planKey,
+      planName: ctx.limits.name,
+      helpTier: tier,
+      thinkingLevel: tier.thinkingLevel,
+      creditsCharged: tier.creditCost,
+      creditsUsed: nextUsed,
+      creditsLimit: ctx.limits.creditsMonth,
+      creditsRemaining: Math.max(0, ctx.limits.creditsMonth - nextUsed),
+    });
+  } catch (err) {
+    if (err.code === 'UNAUTHORIZED' || err.code === 'SESSION_EXPIRED' || err.code === 'AUTH_UNAVAILABLE') {
+      return res.status(err.status || 401).json({ error: err.message, code: err.code });
+    }
+    const mapped = classifyGeminiError(err);
+    return res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
+// Structured JSON contextual page insight banner (Dashboard, Bookings, Rooms, Finances, Tasks, etc.)
+app.post('/api/ai/page-insight', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+    if (ctx.planKey === 'starter') {
+      return res.status(403).json({
+        code: 'PLAN_REQUIRED',
+        requiredPlan: 'professional',
+        error: 'AI Page Insights are available on paid plans. Upgrade in Billing to unlock them.',
+      });
+    }
+
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    const rawPage = String(body.page || 'dashboard').toLowerCase().replace(/[^a-z_]/g, '');
+    const page = ALLOWED_INSIGHT_PAGES.has(rawPage) ? rawPage : 'dashboard';
+    const propertyName = String(body.propertyName || '').trim().slice(0, 120);
+
+    const creditCost = 1;
+    const used = getCreditsUsed(ctx.orgId);
+    if (used + creditCost > ctx.limits.creditsMonth) {
+      return res.status(429).json({
+        code: 'CREDITS_EXHAUSTED',
+        error: `You have reached your ${ctx.limits.name} monthly AI allowance (${ctx.limits.creditsMonth} credits).`,
+      });
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        code: 'AI_NOT_CONFIGURED',
+        error: 'AI service is not configured yet. Please set GEMINI_API_KEY in Settings > Secrets.',
+      });
+    }
+
+    const pageLens = {
+      dashboard: 'overall occupancy, revenue pace, receivables, open tasks/maintenance, and immediate operator focus',
+      bookings: 'booking conversion, cancellation risk, channel mix (direct vs OTA), length of stay, and reservation optimization',
+      rooms: 'room status readiness, turnover speed, utilization gaps, and upsell/pricing opportunities',
+      guests: 'repeat-guest loyalty opportunities, check-in experience, personalized upsells, and review generation',
+      tasks: 'housekeeping bottlenecks, maintenance SLA risks, shift staffing priorities, and preventive checks',
+      finances: 'gross revenue vs expenses, uncollected balances, net margin levers, and cost controls',
+      analytics: 'ADR/RevPAR drivers, occupancy vs rate balance, channel share shifts, and next-month targets',
+      marketing: 'direct-booking campaigns, OTA commission savings, seasonal promotions, and review growth',
+      properties: 'multi-property expansion readiness, portfolio consistency, and per-property operational risks',
+      billing: 'plan ROI and AI/analytics utilization opportunities',
+      exec_stats: 'executive KPIs, risk flags, and strategic next steps',
+    };
+
+    const snapshot = await fetchOperationalSnapshot(ctx, propertyName).catch(() => null);
+    const prompt = [
+      `Analyze the "${page}" view focusing on: ${pageLens[page] || pageLens.dashboard}.`,
+      `Plan tier: ${ctx.limits.name}.`,
+      snapshot?.summary ? `\nLive Operational Snapshot:\n${snapshot.summary}` : '',
+      '\nReturn concise, concrete hospitality insights grounded strictly in the numbers above. Label any estimate clearly.',
+    ].filter(Boolean).join('\n');
+
+    const interaction = await ai.interactions.create({
+      model: DEFAULT_AI_MODEL,
+      input: prompt,
+      system_instruction: 'You are StayPilot AI Analyst. Output strictly valid JSON matching the requested schema. Keep headlines punchy (<90 chars), details specific and actionable, and quickActions phrased as questions a manager can ask in chat.',
+      generation_config: {
+        thinking_level: normalizeThinkingLevel(ctx.limits.statsTier >= 3 ? 'high' : 'low'),
+      },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            headline: { type: 'string' },
+            priorityLevel: { type: 'string', enum: ['low', 'medium', 'high'] },
+            insights: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  title: { type: 'string' },
+                  detail: { type: 'string' },
+                  impact: { type: 'string' },
+                },
+                required: ['title', 'detail', 'impact'],
+              },
+            },
+            quickActions: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+          },
+          required: ['headline', 'priorityLevel', 'insights', 'quickActions'],
+        },
+      },
+      store: false,
+    });
+
+    const rawJson = (interaction.output_text || '').trim();
+    let parsed;
+    try {
+      parsed = JSON.parse(rawJson);
+    } catch {
+      return res.status(502).json({ error: 'Could not parse AI insight response. Please try again.' });
+    }
+
+    const nextUsed = addCreditsUsed(ctx.orgId, creditCost);
+    return res.json({
+      page,
+      planKey: ctx.planKey,
+      planName: ctx.limits.name,
+      headline: String(parsed.headline || 'Live AI Brief').slice(0, 140),
+      priorityLevel: ['low', 'medium', 'high'].includes(parsed.priorityLevel) ? parsed.priorityLevel : 'medium',
+      insights: (Array.isArray(parsed.insights) ? parsed.insights : []).slice(0, 4).map((x) => ({
+        title: String(x?.title || '').slice(0, 80),
+        detail: String(x?.detail || '').slice(0, 260),
+        impact: String(x?.impact || '').slice(0, 60),
+      })),
+      quickActions: (Array.isArray(parsed.quickActions) ? parsed.quickActions : [])
+        .slice(0, 3)
+        .map((q) => String(q || '').slice(0, 120))
+        .filter(Boolean),
+      creditsCharged: creditCost,
+      creditsUsed: nextUsed,
+      creditsLimit: ctx.limits.creditsMonth,
+      creditsRemaining: Math.max(0, ctx.limits.creditsMonth - nextUsed),
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    if (err.code === 'UNAUTHORIZED' || err.code === 'SESSION_EXPIRED' || err.code === 'AUTH_UNAVAILABLE') {
+      return res.status(err.status || 401).json({ error: err.message, code: err.code });
+    }
+    const mapped = classifyGeminiError(err);
+    return res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
+// AI Executive Narrative inside the Exec Stats slide-over panel
+app.post('/api/ai/exec-summary', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+    if (ctx.planKey === 'starter') {
+      return res.status(403).json({
+        code: 'PLAN_REQUIRED',
+        requiredPlan: 'professional',
+        error: 'AI Executive Narratives require a paid plan.',
+      });
+    }
+
+    const creditCost = 2;
+    const used = getCreditsUsed(ctx.orgId);
+    if (used + creditCost > ctx.limits.creditsMonth) {
+      return res.status(429).json({
+        code: 'CREDITS_EXHAUSTED',
+        error: `You have reached your ${ctx.limits.name} monthly AI allowance (${ctx.limits.creditsMonth} credits).`,
+      });
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      return res.status(503).json({
+        code: 'AI_NOT_CONFIGURED',
+        error: 'AI service is not configured yet. Please set GEMINI_API_KEY in Settings > Secrets.',
+      });
+    }
+
+    const propertyName = String(req.body?.propertyName || '').trim().slice(0, 120);
+    const snapshot = await fetchOperationalSnapshot(ctx, propertyName).catch(() => null);
+
+    const depthHint =
+      ctx.planKey === 'sovereign'
+        ? 'Write an investor/boardroom-grade executive narrative with risk matrix, margin levers, anomaly callouts, and 30/60/90-day priorities.'
+        : ctx.planKey === 'scale'
+          ? 'Write a regional-chain leadership narrative covering portfolio efficiency, channel commission levers, and 30/60/90-day goals.'
+          : ctx.planKey === 'enterprise'
+            ? 'Write an executive operations & financial narrative covering multi-property KPIs, risks, and top 4 actions.'
+            : 'Write a crisp, practical owner summary covering current performance and top 3 actions to boost revenue.';
+
+    const interaction = await ai.interactions.create({
+      model: DEFAULT_AI_MODEL,
+      input: [
+        `Organization: ${ctx.orgName} | Plan: ${ctx.limits.name}`,
+        snapshot?.summary ? `\nLive Operational Snapshot:\n${snapshot.summary}` : '\nNo live records yet.',
+        `\nTask: ${depthHint}`,
+      ].join('\n'),
+      system_instruction: 'You are StayPilot Chief Hospitality Strategist. Use clean plain text with concise ## headings and - bullet points. Ground claims strictly in the live snapshot and label illustrative estimates clearly. No raw HTML or code fences.',
+      generation_config: {
+        thinking_level: normalizeThinkingLevel(ctx.limits.thinkingLevel),
+      },
+      store: false,
+    });
+
+    const narrative = (interaction.output_text || '').trim();
+    if (!narrative) {
+      return res.status(502).json({ error: 'The AI returned an empty narrative. Please try again.' });
+    }
+
+    const nextUsed = addCreditsUsed(ctx.orgId, creditCost);
+    return res.json({
+      narrative,
+      planKey: ctx.planKey,
+      planName: ctx.limits.name,
+      reasoningDepth: ctx.limits.thinkingLevel,
+      creditsCharged: creditCost,
+      creditsUsed: nextUsed,
+      creditsLimit: ctx.limits.creditsMonth,
+      creditsRemaining: Math.max(0, ctx.limits.creditsMonth - nextUsed),
+      generatedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    if (err.code === 'UNAUTHORIZED' || err.code === 'SESSION_EXPIRED' || err.code === 'AUTH_UNAVAILABLE') {
+      return res.status(err.status || 401).json({ error: err.message, code: err.code });
+    }
+    const mapped = classifyGeminiError(err);
+    return res.status(mapped.status).json({ error: mapped.message });
+  }
+});
+
+// ---------- Plans API (Includes Chain Scale $599/mo & Global Sovereign $1,999/mo) ----------
+app.use('/api/plans', enforceSameOrigin, planRateLimiter, express.json({ limit: '16kb' }));
+
+app.get('/api/plans', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  return res.json({ premiumPlans: PREMIUM_PLANS, limits: PLAN_LIMITS });
+});
+
+app.post('/api/plans/switch', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+    const planKey = String(req.body?.planKey || '').trim().toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(PLAN_LIMITS, planKey)) {
+      return res.status(400).json({ error: 'Invalid plan selected.' });
+    }
+    if (ctx.orgId.startsWith('user:')) {
+      return res.status(400).json({ error: 'No organization found for this account yet.' });
+    }
+    if (!ctx.isOwner) {
+      return res.status(403).json({
+        error: 'Only the organization owner can change the billing plan.',
+        code: 'OWNER_REQUIRED',
+      });
+    }
+
+    await supabasePatch(
+      `/rest/v1/organizations?id=eq.${encodeURIComponent(ctx.orgId)}`,
+      ctx.token,
+      { plan_key: planKey }
+    );
+
+    const plan = PLAN_LIMITS[planKey];
+    return res.json({
+      ok: true,
+      planKey,
+      planName: plan.name,
+      priceUsd: plan.priceUsd,
+      creditsLimit: plan.creditsMonth,
+      statsTier: plan.statsTier,
+      message: `Switched to ${plan.name} plan (test mode — no real charge).`,
+    });
+  } catch (err) {
+    return res.status(safeHttpStatus(err.status, 401)).json({
+      error: err.message || 'Could not update your plan.',
+      code: err.code || 'PLAN_SWITCH_FAILED',
+    });
+  }
+});
+
+// ---------- Advanced Statistics & Executive Analytics API (Tier-Gated) ----------
+function round2(n) {
+  return Math.round((Number(n) || 0) * 100) / 100;
+}
+
+function safePct(num, den) {
+  if (!den || den <= 0) return 0;
+  return round2((num / den) * 100);
+}
+
+app.get('/api/analytics/executive', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+    const tier = ctx.limits.statsTier;
+
+    if (tier < 1) {
+      return res.status(403).json({
+        code: 'PLAN_REQUIRED',
+        planKey: ctx.planKey,
+        planName: ctx.limits.name,
+        statsTier: 0,
+        error: 'Advanced Statistics & Executive Analytics is unlocked on Professional and higher plans.',
+      });
+    }
+
+    if (ctx.orgId.startsWith('user:')) {
+      return res.json({
+        planKey: ctx.planKey,
+        planName: ctx.limits.name,
+        statsTier: tier,
+        currency: 'USD',
+        propertyCount: 0,
+        core: {
+          grossRevenue: 0, collectedRevenue: 0, balanceDue: 0, collectionRate: 0,
+          totalExpenses: 0, netProfit: 0, netMargin: 0, adr: 0, revpar: 0, occupancyRate: 0,
+          activeBookings: 0, totalRooms: 0, totalRoomNights: 0,
+          channelMix: [], expenseBreakdown: [],
+        },
+      });
+    }
+
+    const encodedOrg = encodeURIComponent(ctx.orgId);
+    const [propertiesRaw, roomsRaw, bookingsRaw, expensesRaw, tasksRaw, maintRaw, guestsRaw] = await Promise.all([
+      supabaseFetch(`/rest/v1/properties?organization_id=eq.${encodedOrg}&select=id,name,property_type,city,currency`, ctx.token).catch(() => []),
+      supabaseFetch(`/rest/v1/rooms?organization_id=eq.${encodedOrg}&select=id,property_id,status`, ctx.token).catch(() => []),
+      supabaseFetch(`/rest/v1/bookings?organization_id=eq.${encodedOrg}&select=id,property_id,guest_id,status,nights,nightly_rate,total_price,paid_amount,source,check_in_date,created_at`, ctx.token).catch(() => []),
+      supabaseFetch(`/rest/v1/expenses?organization_id=eq.${encodedOrg}&select=id,property_id,category_name,amount,incurred_at`, ctx.token).catch(() => []),
+      tier >= 2 ? supabaseFetch(`/rest/v1/tasks?organization_id=eq.${encodedOrg}&select=id,property_id,status,priority`, ctx.token).catch(() => []) : Promise.resolve([]),
+      tier >= 2 ? supabaseFetch(`/rest/v1/maintenance_requests?organization_id=eq.${encodedOrg}&select=id,property_id,status,priority`, ctx.token).catch(() => []) : Promise.resolve([]),
+      tier >= 2 ? supabaseFetch(`/rest/v1/guests?organization_id=eq.${encodedOrg}&select=id`, ctx.token).catch(() => []) : Promise.resolve([]),
+    ]);
+
+    const properties = Array.isArray(propertiesRaw) ? propertiesRaw : [];
+    const allRooms = Array.isArray(roomsRaw) ? roomsRaw : [];
+    const allBookings = Array.isArray(bookingsRaw) ? bookingsRaw : [];
+    const allExpenses = Array.isArray(expensesRaw) ? expensesRaw : [];
+    const allTasks = Array.isArray(tasksRaw) ? tasksRaw : [];
+    const allMaint = Array.isArray(maintRaw) ? maintRaw : [];
+    const allGuests = Array.isArray(guestsRaw) ? guestsRaw : [];
+
+    // Single-property scope for Professional; full portfolio for Enterprise+
+    const requestedProp = String(req.query.propertyId || '').trim();
+    const scopedProps = tier >= 2
+      ? properties
+      : properties.length
+        ? [properties.find((p) => p.id === requestedProp) || properties[0]]
+        : [];
+    const propIds = new Set(scopedProps.map((p) => p.id));
+    const filterByScope = (arr) => (tier >= 2 ? arr : arr.filter((item) => !item.property_id || propIds.has(item.property_id)));
+
+    const rooms = filterByScope(allRooms);
+    const bookings = filterByScope(allBookings);
+    const expenses = filterByScope(allExpenses);
+    const currency = scopedProps[0]?.currency || 'USD';
+
+    const activeBookings = bookings.filter((b) => !['cancelled', 'no_show'].includes(String(b.status || '').toLowerCase()));
+    const cancelledBookings = bookings.filter((b) => ['cancelled', 'no_show'].includes(String(b.status || '').toLowerCase()));
+
+    const grossRevenue = round2(activeBookings.reduce((s, b) => s + Number(b.total_price || 0), 0));
+    const collectedRevenue = round2(activeBookings.reduce((s, b) => s + Number(b.paid_amount || 0), 0));
+    const balanceDue = round2(Math.max(0, grossRevenue - collectedRevenue));
+    const totalExpenses = round2(expenses.reduce((s, e) => s + Number(e.amount || 0), 0));
+    const netProfit = round2(grossRevenue - totalExpenses);
+    const totalRoomNights = activeBookings.reduce((s, b) => s + Math.max(1, Number(b.nights || 1)), 0);
+    const availableRoomNights = Math.max(1, rooms.length * 30);
+    const adr = round2(totalRoomNights > 0 ? grossRevenue / totalRoomNights : 0);
+    const revpar = round2(grossRevenue / availableRoomNights);
+    const occupancyRate = Math.min(100, safePct(totalRoomNights, availableRoomNights));
+    const netMargin = safePct(netProfit, grossRevenue);
+    const collectionRate = safePct(collectedRevenue, grossRevenue);
+
+    const channelMap = new Map();
+    for (const b of activeBookings) {
+      const src = String(b.source || 'direct').toLowerCase();
+      const prev = channelMap.get(src) || { channel: src, bookings: 0, revenue: 0 };
+      prev.bookings += 1;
+      prev.revenue = round2(prev.revenue + Number(b.total_price || 0));
+      channelMap.set(src, prev);
+    }
+    const channelMix = [...channelMap.values()]
+      .sort((a, b) => b.revenue - a.revenue)
+      .map((c) => ({ ...c, sharePct: safePct(c.revenue, grossRevenue) }));
+
+    const expMap = new Map();
+    for (const e of expenses) {
+      const cat = String(e.category_name || 'Operations');
+      expMap.set(cat, round2((expMap.get(cat) || 0) + Number(e.amount || 0)));
+    }
+    const expenseBreakdown = [...expMap.entries()]
+      .map(([category, amount]) => ({ category, amount, sharePct: safePct(amount, totalExpenses) }))
+      .sort((a, b) => b.amount - a.amount);
+
+    const payload = {
+      planKey: ctx.planKey,
+      planName: ctx.limits.name,
+      statsTier: tier,
+      orgName: ctx.orgName,
+      currency,
+      propertyCount: scopedProps.length,
+      scopeLabel: tier >= 2 ? `Portfolio-wide (${scopedProps.length} properties)` : `Single Property (${scopedProps[0]?.name || 'Active'})`,
+      core: {
+        grossRevenue,
+        collectedRevenue,
+        balanceDue,
+        collectionRate,
+        totalExpenses,
+        netProfit,
+        netMargin,
+        adr,
+        revpar,
+        occupancyRate,
+        activeBookings: activeBookings.length,
+        totalRooms: rooms.length,
+        totalRoomNights,
+        channelMix,
+        expenseBreakdown,
+      },
+    };
+
+    // Tier 2+: Enterprise Portfolio, Operations & Loyalty Metrics
+    if (tier >= 2) {
+      const goppar = round2(netProfit / availableRoomNights);
+      const cancellationRate = safePct(cancelledBookings.length, bookings.length);
+      const alos = round2(activeBookings.length > 0 ? totalRoomNights / activeBookings.length : 0);
+
+      const guestBookings = new Map();
+      for (const b of activeBookings) {
+        if (!b.guest_id) continue;
+        guestBookings.set(b.guest_id, (guestBookings.get(b.guest_id) || 0) + 1);
+      }
+      const uniqueGuestsWithStays = guestBookings.size;
+      const repeatGuests = [...guestBookings.values()].filter((cnt) => cnt >= 2).length;
+      const repeatGuestRate = safePct(repeatGuests, uniqueGuestsWithStays);
+
+      const doneTasks = allTasks.filter((t) => ['completed', 'done', 'resolved'].includes(String(t.status || '').toLowerCase())).length;
+      const openMaint = allMaint.filter((m) => !['completed', 'done', 'resolved', 'closed'].includes(String(m.status || '').toLowerCase())).length;
+      const urgentMaint = allMaint.filter((m) => !['completed', 'done', 'resolved', 'closed'].includes(String(m.status || '').toLowerCase()) && ['high', 'urgent', 'critical'].includes(String(m.priority || '').toLowerCase())).length;
+
+      const propertyBenchmark = properties.map((p) => {
+        const pRooms = allRooms.filter((r) => r.property_id === p.id);
+        const pBk = activeBookings.filter((b) => b.property_id === p.id);
+        const pAllBk = allBookings.filter((b) => b.property_id === p.id);
+        const pCancel = pAllBk.filter((b) => ['cancelled', 'no_show'].includes(String(b.status || '').toLowerCase())).length;
+        const pExp = allExpenses.filter((e) => e.property_id === p.id).reduce((s, e) => s + Number(e.amount || 0), 0);
+        const pRev = pBk.reduce((s, b) => s + Number(b.total_price || 0), 0);
+        const pNights = pBk.reduce((s, b) => s + Math.max(1, Number(b.nights || 1)), 0);
+        const pAvail = Math.max(1, pRooms.length * 30);
+        return {
+          id: p.id,
+          name: p.name || 'Unnamed',
+          city: p.city || '—',
+          rooms: pRooms.length,
+          bookings: pBk.length,
+          revenue: round2(pRev),
+          expenses: round2(pExp),
+          netProfit: round2(pRev - pExp),
+          occupancyRate: Math.min(100, safePct(pNights, pAvail)),
+          adr: round2(pNights > 0 ? pRev / pNights : 0),
+          revpar: round2(pRev / pAvail),
+          cancellationRate: safePct(pCancel, pAllBk.length),
+        };
+      }).sort((a, b) => b.revpar - a.revpar);
+
+      payload.enterprise = {
+        goppar,
+        cancellationRate,
+        alos,
+        totalGuests: allGuests.length,
+        repeatGuests,
+        repeatGuestRate,
+        taskCompletionRate: safePct(doneTasks, allTasks.length),
+        tasksTotal: allTasks.length,
+        tasksCompleted: doneTasks,
+        openMaintenance: openMaint,
+        urgentMaintenance: urgentMaint,
+        propertyBenchmark,
+      };
+    }
+
+    // Tier 3+: Chain Scale 30/60/90-Day Forecasts, Lead-Time Cohorts, Commission Savings & Ranking
+    if (tier >= 3) {
+      const monthlyRunRate = Math.max(grossRevenue, revpar * availableRoomNights);
+      const forecasts = [30, 60, 90].map((days) => {
+        const factor = days / 30;
+        const baseRev = round2(monthlyRunRate * factor);
+        return {
+          horizonDays: days,
+          conservative: round2(baseRev * 0.9),
+          base: baseRev,
+          upside: round2(baseRev * 1.18),
+          expectedNetBase: round2(baseRev * (netMargin > 0 ? netMargin / 100 : 0.28)),
+        };
+      });
+
+      const leadBuckets = { sameDay: 0, days1to7: 0, days8to30: 0, days31Plus: 0 };
+      for (const b of activeBookings) {
+        if (!b.check_in_date || !b.created_at) continue;
+        const diffDays = Math.round((new Date(b.check_in_date).getTime() - new Date(b.created_at).getTime()) / 86400000);
+        if (diffDays <= 0) leadBuckets.sameDay += 1;
+        else if (diffDays <= 7) leadBuckets.days1to7 += 1;
+        else if (diffDays <= 30) leadBuckets.days8to30 += 1;
+        else leadBuckets.days31Plus += 1;
+      }
+
+      const directRev = channelMix
+        .filter((c) => c.channel === 'direct' || c.channel === 'website' || c.channel === 'walk_in')
+        .reduce((sum, c) => sum + (Number(c.revenue) || 0), 0);
+      const otaRev = Math.max(0, grossRevenue - directRev);
+      const estimatedOtaCommissionPaid = round2(otaRev * 0.15);
+      const potentialSavingsAt20PctShift = round2(otaRev * 0.2 * 0.15);
+
+      const ranking = (payload.enterprise?.propertyBenchmark || []).map((p) => {
+        const score = Math.round(
+          Math.min(40, p.occupancyRate * 0.45) +
+          Math.min(35, p.revenue > 0 ? ((p.netProfit / p.revenue) * 50) : 0) +
+          Math.max(0, 25 - p.cancellationRate)
+        );
+        return { ...p, efficiencyScore: Math.max(0, Math.min(100, score)) };
+      }).sort((a, b) => b.efficiencyScore - a.efficiencyScore);
+
+      payload.scale = {
+        forecasts,
+        leadTimeBuckets: leadBuckets,
+        directRevenue: round2(directRev),
+        otaRevenue: round2(otaRev),
+        estimatedOtaCommissionPaid,
+        potentialSavingsAt20PctShift,
+        propertyRanking: ranking,
+      };
+    }
+
+    // Tier 4: Global Sovereign Boardroom Health Index, Risk & Anomaly Detection Engine
+    if (tier >= 4) {
+      const anomalies = [];
+      if (grossRevenue > 0 && balanceDue / grossRevenue > 0.25) {
+        anomalies.push({
+          severity: 'high',
+          title: 'Elevated Uncollected Receivables',
+          detail: `${safePct(balanceDue, grossRevenue)}% of booked revenue (${currency} ${balanceDue.toLocaleString()}) remains uncollected.`,
+        });
+      }
+      if ((payload.enterprise?.cancellationRate || 0) >= 15) {
+        anomalies.push({
+          severity: 'high',
+          title: 'High Cancellation Rate',
+          detail: `${payload.enterprise.cancellationRate}% of reservations are cancelled or no-show — consider deposit/flexible-tier rules.`,
+        });
+      }
+      if (grossRevenue > 0 && totalExpenses / grossRevenue > 0.72) {
+        anomalies.push({
+          severity: 'medium',
+          title: 'Operating Cost Pressure',
+          detail: `Expenses consume ${safePct(totalExpenses, grossRevenue)}% of gross revenue, compressing net margin to ${netMargin}%.`,
+        });
+      }
+      if ((payload.enterprise?.urgentMaintenance || 0) > 0) {
+        anomalies.push({
+          severity: 'high',
+          title: 'Urgent Maintenance Backlog',
+          detail: `${payload.enterprise.urgentMaintenance} high/critical maintenance request(s) remain open across your portfolio.`,
+        });
+      }
+      const topChannelShare = channelMix[0]?.sharePct || 0;
+      if (topChannelShare >= 65 && channelMix[0]?.channel !== 'direct') {
+        anomalies.push({
+          severity: 'medium',
+          title: 'OTA Channel Concentration Risk',
+          detail: `${topChannelShare}% of revenue depends on "${channelMix[0].channel}". Shifting share to direct lowers commission exposure.`,
+        });
+      }
+      if (anomalies.length === 0) {
+        anomalies.push({
+          severity: 'low',
+          title: 'Portfolio Operating Within Target Guardrails',
+          detail: 'No critical financial, collection, cancellation, or maintenance anomalies detected in the current snapshot.',
+        });
+      }
+
+      const healthIndex = Math.max(
+        0,
+        Math.min(
+          100,
+          Math.round(
+            Math.min(30, occupancyRate * 0.35) +
+            Math.min(25, Math.max(0, netMargin * 0.55)) +
+            Math.min(20, collectionRate * 0.2) +
+            Math.max(0, 15 - (payload.enterprise?.cancellationRate || 0) * 0.75) +
+            Math.min(10, (payload.enterprise?.taskCompletionRate || 100) * 0.1)
+          )
+        )
+      );
+
+      const channelConcentrationIndex = round2(
+        channelMix.reduce((sum, c) => sum + Math.pow(c.sharePct / 100, 2), 0) * 100
+      );
+
+      payload.sovereign = {
+        healthIndex,
+        healthBand: healthIndex >= 80 ? 'Institutional Strong' : healthIndex >= 60 ? 'Healthy · Monitor' : 'Action Required',
+        channelConcentrationIndex,
+        concentrationRisk: channelConcentrationIndex >= 55 ? 'High' : channelConcentrationIndex >= 35 ? 'Moderate' : 'Diversified',
+        anomalies,
+        boardroomNarrative: `Portfolio Health Index ${healthIndex}/100 across ${scopedProps.length} property(ies) with ${currency} ${grossRevenue.toLocaleString()} gross revenue, ${netMargin}% net margin, ${occupancyRate}% occupancy, and ${currency} ${payload.enterprise?.goppar || 0} GOPPAR.`,
+      };
+    }
+
+    return res.json(payload);
+  } catch (err) {
+    return res.status(safeHttpStatus(err.status, 401)).json({
+      error: err.message || 'Could not compute executive analytics.',
+      code: err.code || 'ANALYTICS_ERROR',
+    });
+  }
+});
+
+// Finances CSV export (paid plans only, formula-safe)
+app.get('/api/finances/export.csv', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+    if (ctx.planKey === 'starter') {
+      return res.status(403).json({ error: 'CSV export requires Professional plan or higher.' });
+    }
+    if (ctx.orgId.startsWith('user:')) {
+      return res.status(400).json({ error: 'No organization found for this account yet.' });
+    }
+    const propertyId = String(req.query.propertyId || '').trim();
+    if (propertyId && !/^[A-Za-z0-9_-]{1,64}$/.test(propertyId)) {
+      return res.status(400).json({ error: 'Invalid property filter.' });
+    }
+    const filter = propertyId ? `&property_id=eq.${encodeURIComponent(propertyId)}` : '';
+    const [bookings, expenses] = await Promise.all([
+      supabaseFetch(
+        `/rest/v1/bookings?organization_id=eq.${encodeURIComponent(ctx.orgId)}${filter}&select=reference,status,check_in_date,check_out_date,nights,total_price,paid_amount,source`,
+        ctx.token
+      ).catch(() => []),
+      supabaseFetch(
+        `/rest/v1/expenses?organization_id=eq.${encodeURIComponent(ctx.orgId)}${filter}&select=title,category_name,amount,incurred_at,notes`,
+        ctx.token
+      ).catch(() => []),
+    ]);
+    const safeCell = (val) => {
+      let s = String(val ?? '');
+      if (/^[=+\-@\t\r]/.test(s)) s = `'${s}`;
+      return `"${s.replace(/"/g, '""')}"`;
+    };
+    const rows = [
+      ['Type', 'Date', 'Reference/Title', 'Category/Source', 'Status', 'Total', 'Paid'],
+      ...(Array.isArray(bookings) ? bookings : []).map((b) => [
+        'Booking',
+        b.check_in_date || '',
+        b.reference || '',
+        b.source || 'direct',
+        b.status || '',
+        b.total_price ?? 0,
+        b.paid_amount ?? 0,
+      ]),
+      ...(Array.isArray(expenses) ? expenses : []).map((e) => [
+        'Expense',
+        e.incurred_at || '',
+        e.title || '',
+        e.category_name || 'Operations',
+        'paid',
+        e.amount ?? 0,
+        e.amount ?? 0,
+      ]),
+    ];
+    const csv = rows.map((r) => r.map(safeCell).join(',')).join('\n');
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="staypilot-finances.csv"');
+    return res.send(csv);
+  } catch (err) {
+    return res.status(safeHttpStatus(err.status, 401)).json({ error: err.message || 'Export failed.' });
+  }
+});
+
+// ---------- Guest QR Pass Generation, Verification & Fast Check-In API ----------
+function loadOrCreateQrSecret() {
+  if (process.env.QR_SIGNING_SECRET && String(process.env.QR_SIGNING_SECRET).trim()) {
+    return String(process.env.QR_SIGNING_SECRET).trim();
+  }
+  try {
+    if (fs.existsSync(QR_SECRET_FILE)) {
+      const saved = fs.readFileSync(QR_SECRET_FILE, 'utf8').trim();
+      if (saved.length >= 32) return saved;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    ensureRuntimeDataDir();
+    fs.writeFileSync(QR_SECRET_FILE, generated, { encoding: 'utf8', mode: 0o600 });
+    return generated;
+  } catch {
+    return crypto.randomBytes(32);
+  }
+}
+const QR_SIGNING_SECRET = loadOrCreateQrSecret();
+const qrRateLimiter = createRateLimiter({ maxRequests: 60, windowMs: 60_000, prefix: 'qr' });
+
+function signQrPayload(payloadB64) {
+  return crypto
+    .createHmac('sha256', QR_SIGNING_SECRET)
+    .update(payloadB64)
+    .digest('base64url')
+    .slice(0, 16);
+}
+
+function createGuestPassCode(guestId, orgId) {
+  const payloadB64 = Buffer.from(
+    JSON.stringify({ v: 1, gid: String(guestId), oid: String(orgId) }),
+    'utf8'
+  ).toString('base64url');
+  return `SP1.${payloadB64}.${signQrPayload(payloadB64)}`;
+}
+
+function parsePassCode(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return null;
+  if (text.startsWith('SP1.')) {
+    const parts = text.split('.');
+    if (parts.length !== 3) return null;
+    const [, payloadB64, sig] = parts;
+    if (!payloadB64 || !sig || payloadB64.length > 512) return null;
+    try {
+      const parsed = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+      if (!parsed || parsed.v !== 1 || typeof parsed.gid !== 'string' || typeof parsed.oid !== 'string') {
+        return null;
+      }
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(parsed.gid) || !/^[A-Za-z0-9_-]{1,64}$/.test(parsed.oid)) {
+        return null;
+      }
+      const expected = signQrPayload(payloadB64);
+      const sigBuf = Buffer.from(sig);
+      const expBuf = Buffer.from(expected);
+      const sigValid = sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf);
+      return { kind: 'guest_pass', guestId: parsed.gid, orgId: parsed.oid, sigValid };
+    } catch {
+      return null;
+    }
+  }
+  // Allow scanning or manually entering a booking reference like SP-AB12C
+  if (/^SP-[A-Z0-9]{4,12}$/i.test(text)) {
+    return { kind: 'booking_ref', reference: text.toUpperCase() };
+  }
+  // Also allow raw guest UUID if a valid ID format was scanned
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text)) {
+    return { kind: 'guest_id', guestId: text.toLowerCase() };
+  }
+  return null;
+}
+
+app.use('/api/qr', enforceSameOrigin, qrRateLimiter, express.json({ limit: '32kb' }));
+
+app.get('/api/qr/guest/:guestId', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+    if (ctx.orgId.startsWith('user:')) {
+      return res.status(400).json({ error: 'No organization found for this account yet.' });
+    }
+    const guestId = String(req.params.guestId || '').trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(guestId)) {
+      return res.status(400).json({ error: 'Invalid guest identifier.' });
+    }
+
+    const rows = await supabaseFetch(
+      `/rest/v1/guests?organization_id=eq.${encodeURIComponent(ctx.orgId)}&id=eq.${encodeURIComponent(guestId)}&select=id,first_name,last_name,email,phone,nationality,id_type,id_number&limit=1`,
+      ctx.token
+    );
+    const guest = Array.isArray(rows) ? rows[0] : null;
+    if (!guest) {
+      return res.status(404).json({ error: 'Guest not found in your organization.' });
+    }
+
+    const passCode = createGuestPassCode(guest.id, ctx.orgId);
+    const qrDataUrl = await QRCode.toDataURL(passCode, {
+      width: 512,
+      margin: 2,
+      errorCorrectionLevel: 'H',
+      color: { dark: '#0b192c', light: '#ffffff' },
+    });
+
+    return res.json({
+      passCode,
+      shortCode: `SP-${String(guest.id).slice(0, 8).toUpperCase()}`,
+      qrDataUrl,
+      orgName: ctx.orgName,
+      issuedAt: new Date().toISOString(),
+      guest: {
+        id: guest.id,
+        firstName: guest.first_name || '',
+        lastName: guest.last_name || '',
+        email: guest.email || '',
+        phone: guest.phone || '',
+        nationality: guest.nationality || '',
+        idType: guest.id_type || '',
+        idNumber: guest.id_number || '',
+      },
+    });
+  } catch (err) {
+    return res.status(safeHttpStatus(err.status, 401)).json({
+      error: err.message || 'Could not generate QR pass.',
+      code: err.code || 'QR_GENERATE_ERROR',
+    });
+  }
+});
+
+app.post('/api/qr/verify', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+    if (ctx.orgId.startsWith('user:')) {
+      return res.status(400).json({ error: 'No organization found for this account yet.' });
+    }
+    const rawCode = String(req.body?.code || '').trim();
+    if (!rawCode || rawCode.length > 600) {
+      return res.status(400).json({ error: 'Please scan or enter a valid StayPilot QR pass or booking reference.' });
+    }
+
+    const parsed = parsePassCode(rawCode);
+    if (!parsed) {
+      return res.status(400).json({
+        error: 'Unrecognized QR code. Scan a StayPilot Guest Check-In Pass or enter a booking reference (e.g., SP-AB12C).',
+        code: 'INVALID_QR',
+      });
+    }
+
+    let guest = null;
+    let bookings = [];
+    let sigVerified = false;
+    const encOrg = encodeURIComponent(ctx.orgId);
+
+    if (parsed.kind === 'guest_pass') {
+      if (parsed.orgId !== ctx.orgId) {
+        return res.status(403).json({
+          error: 'This QR pass belongs to a different property organization.',
+          code: 'WRONG_ORGANIZATION',
+        });
+      }
+      sigVerified = parsed.sigValid;
+      const [gRows, bRows] = await Promise.all([
+        supabaseFetch(
+          `/rest/v1/guests?organization_id=eq.${encOrg}&id=eq.${encodeURIComponent(parsed.guestId)}&select=id,first_name,last_name,email,phone,nationality,id_type,id_number,notes&limit=1`,
+          ctx.token
+        ).catch(() => []),
+        supabaseFetch(
+          `/rest/v1/bookings?organization_id=eq.${encOrg}&guest_id=eq.${encodeURIComponent(parsed.guestId)}&order=check_in_date.desc&limit=10`,
+          ctx.token
+        ).catch(() => []),
+      ]);
+      guest = Array.isArray(gRows) ? gRows[0] : null;
+      bookings = Array.isArray(bRows) ? bRows : [];
+    } else if (parsed.kind === 'guest_id') {
+      const [gRows, bRows] = await Promise.all([
+        supabaseFetch(
+          `/rest/v1/guests?organization_id=eq.${encOrg}&id=eq.${encodeURIComponent(parsed.guestId)}&select=id,first_name,last_name,email,phone,nationality,id_type,id_number,notes&limit=1`,
+          ctx.token
+        ).catch(() => []),
+        supabaseFetch(
+          `/rest/v1/bookings?organization_id=eq.${encOrg}&guest_id=eq.${encodeURIComponent(parsed.guestId)}&order=check_in_date.desc&limit=10`,
+          ctx.token
+        ).catch(() => []),
+      ]);
+      guest = Array.isArray(gRows) ? gRows[0] : null;
+      bookings = Array.isArray(bRows) ? bRows : [];
+    } else if (parsed.kind === 'booking_ref') {
+      const bRows = await supabaseFetch(
+        `/rest/v1/bookings?organization_id=eq.${encOrg}&reference=eq.${encodeURIComponent(parsed.reference)}&limit=5`,
+        ctx.token
+      ).catch(() => []);
+      bookings = Array.isArray(bRows) ? bRows : [];
+      const firstGuestId = bookings[0]?.guest_id;
+      if (firstGuestId) {
+        const gRows = await supabaseFetch(
+          `/rest/v1/guests?organization_id=eq.${encOrg}&id=eq.${encodeURIComponent(firstGuestId)}&select=id,first_name,last_name,email,phone,nationality,id_type,id_number,notes&limit=1`,
+          ctx.token
+        ).catch(() => []);
+        guest = Array.isArray(gRows) ? gRows[0] : null;
+      }
+    }
+
+    if (!guest && bookings.length === 0) {
+      return res.status(404).json({
+        error: 'No matching guest or booking was found in your organization.',
+        code: 'PASS_NOT_FOUND',
+      });
+    }
+
+    // Fetch property, room, and bed labels for clear front-desk display
+    const [propsRaw, roomsRaw, bedsRaw] = await Promise.all([
+      supabaseFetch(`/rest/v1/properties?organization_id=eq.${encOrg}&select=id,name,currency`, ctx.token).catch(() => []),
+      supabaseFetch(`/rest/v1/rooms?organization_id=eq.${encOrg}&select=id,room_number,name,status`, ctx.token).catch(() => []),
+      supabaseFetch(`/rest/v1/beds?organization_id=eq.${encOrg}&select=id,label,status`, ctx.token).catch(() => []),
+    ]);
+    const propMap = new Map((Array.isArray(propsRaw) ? propsRaw : []).map((p) => [p.id, p]));
+    const roomMap = new Map((Array.isArray(roomsRaw) ? roomsRaw : []).map((r) => [r.id, r]));
+    const bedMap = new Map((Array.isArray(bedsRaw) ? bedsRaw : []).map((b) => [b.id, b]));
+
+    const mappedBookings = bookings.map((b) => {
+      const prop = propMap.get(b.property_id);
+      const room = roomMap.get(b.room_id);
+      const bed = bedMap.get(b.bed_id);
+      const total = Number(b.total_price) || 0;
+      const paid = Number(b.paid_amount) || 0;
+      return {
+        id: b.id,
+        reference: b.reference || '',
+        status: String(b.status || 'pending').toLowerCase(),
+        checkInDate: b.check_in_date || '',
+        checkOutDate: b.check_out_date || '',
+        nights: Number(b.nights) || 1,
+        propertyName: prop?.name || 'Property',
+        currency: prop?.currency || 'USD',
+        roomLabel: room ? (room.room_number ? `Room ${room.room_number}` : room.name || 'Room') : '',
+        bedLabel: bed?.label || '',
+        totalPrice: total,
+        paidAmount: paid,
+        balanceDue: Math.max(0, round2(total - paid)),
+        canCheckIn: ['pending', 'confirmed'].includes(String(b.status || '').toLowerCase()),
+      };
+    });
+
+    return res.json({
+      verified: true,
+      sigVerified,
+      matchKind: parsed.kind,
+      shortCode: guest ? `SP-${String(guest.id).slice(0, 8).toUpperCase()}` : parsed.reference || '',
+      guest: guest
+        ? {
+            id: guest.id,
+            firstName: guest.first_name || '',
+            lastName: guest.last_name || '',
+            email: guest.email || '',
+            phone: guest.phone || '',
+            nationality: guest.nationality || '',
+            idType: guest.id_type || '',
+            idNumber: guest.id_number || '',
+          }
+        : null,
+      bookings: mappedBookings,
+    });
+  } catch (err) {
+    return res.status(safeHttpStatus(err.status, 401)).json({
+      error: err.message || 'Could not verify QR pass.',
+      code: err.code || 'QR_VERIFY_ERROR',
+    });
+  }
+});
+
+app.post('/api/qr/checkin', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+    if (ctx.orgId.startsWith('user:')) {
+      return res.status(400).json({ error: 'No organization found for this account yet.' });
+    }
+    const bookingId = String(req.body?.bookingId || '').trim();
+    const guestId = String(req.body?.guestId || '').trim();
+    const idType = String(req.body?.idType || '').trim().slice(0, 60);
+    const idNumber = String(req.body?.idNumber || '').trim().slice(0, 80);
+
+    if (!bookingId || !/^[A-Za-z0-9_-]{1,64}$/.test(bookingId)) {
+      return res.status(400).json({ error: 'Invalid booking identifier.' });
+    }
+    if (guestId && !/^[A-Za-z0-9_-]{1,64}$/.test(guestId)) {
+      return res.status(400).json({ error: 'Invalid guest identifier.' });
+    }
+
+    const encOrg = encodeURIComponent(ctx.orgId);
+    const bRows = await supabaseFetch(
+      `/rest/v1/bookings?organization_id=eq.${encOrg}&id=eq.${encodeURIComponent(bookingId)}&limit=1`,
+      ctx.token
+    );
+    const booking = Array.isArray(bRows) ? bRows[0] : null;
+    if (!booking) {
+      return res.status(404).json({ error: 'Booking not found in your organization.' });
+    }
+    if (guestId && booking.guest_id && booking.guest_id !== guestId) {
+      return res.status(403).json({ error: 'This booking does not match the scanned guest pass.' });
+    }
+    const currentStatus = String(booking.status || '').toLowerCase();
+    if (currentStatus === 'checked_in') {
+      return res.json({
+        ok: true,
+        alreadyCheckedIn: true,
+        bookingId: booking.id,
+        reference: booking.reference || '',
+        status: 'checked_in',
+        message: 'This guest is already checked in.',
+      });
+    }
+    if (!['pending', 'confirmed'].includes(currentStatus)) {
+      return res.status(409).json({
+        error: `Cannot check in a booking with status "${currentStatus}".`,
+      });
+    }
+
+    await supabasePatch(
+      `/rest/v1/bookings?organization_id=eq.${encOrg}&id=eq.${encodeURIComponent(booking.id)}`,
+      ctx.token,
+      { status: 'checked_in' }
+    );
+
+    const sideUpdates = [];
+    if (booking.room_id) {
+      sideUpdates.push(
+        supabasePatch(
+          `/rest/v1/rooms?organization_id=eq.${encOrg}&id=eq.${encodeURIComponent(booking.room_id)}`,
+          ctx.token,
+          { status: 'occupied' }
+        ).catch(() => null)
+      );
+    }
+    if (booking.bed_id) {
+      sideUpdates.push(
+        supabasePatch(
+          `/rest/v1/beds?organization_id=eq.${encOrg}&id=eq.${encodeURIComponent(booking.bed_id)}`,
+          ctx.token,
+          { status: 'occupied' }
+        ).catch(() => null)
+      );
+    }
+    if (booking.guest_id && (idType || idNumber)) {
+      const idPatch = {};
+      if (idType) idPatch.id_type = idType;
+      if (idNumber) idPatch.id_number = idNumber;
+      sideUpdates.push(
+        supabasePatch(
+          `/rest/v1/guests?organization_id=eq.${encOrg}&id=eq.${encodeURIComponent(booking.guest_id)}`,
+          ctx.token,
+          idPatch
+        ).catch(() => null)
+      );
+    }
+    await Promise.all(sideUpdates);
+
+    return res.json({
+      ok: true,
+      alreadyCheckedIn: false,
+      bookingId: booking.id,
+      reference: booking.reference || '',
+      status: 'checked_in',
+      message: `Checked in ${booking.reference || 'booking'} successfully!`,
+    });
+  } catch (err) {
+    return res.status(safeHttpStatus(err.status, 401)).json({
+      error: err.message || 'Check-in failed. Please try again.',
+      code: err.code || 'QR_CHECKIN_ERROR',
+    });
+  }
+});
+
+// Serve local jsQR browser bundle (zero external CDN dependency)
+app.get('/vendor/jsqr.js', (_req, res) => {
+  res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+  res.setHeader('Cache-Control', 'public, max-age=86400');
+  res.sendFile(path.join(__dirname, 'node_modules', 'jsqr', 'dist', 'jsQR.js'));
+});
+
+// Unknown API routes return JSON 404 instead of index.html
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'API route not found.' });
+});
+
+app.use(
+  '/assets',
+  express.static(path.join(__dirname, 'assets'), {
+    maxAge: 0,
+    setHeaders: (res) => {
+      res.setHeader('Cache-Control', 'no-store');
+    },
+  })
+);
+
+const publicFiles = [
+  'manifest.webmanifest',
+  'icon-192.png',
+  'icon-512.png',
+  'sw.js',
+  '404.html',
+  'enhancements.css',
+  'enhancements.js',
+];
+
+for (const file of publicFiles) {
+  app.get(`/${file}`, (_req, res) => {
+    if (file === 'sw.js' || file === 'enhancements.css' || file === 'enhancements.js' || file === '404.html') {
+      res.setHeader('Cache-Control', 'no-store');
+    }
+    res.sendFile(path.join(__dirname, file));
+  });
+}
+
+app.use((req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    return next();
+  }
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(path.join(__dirname, 'index.html'));
+});
+
+// Clean JSON error handler (prevents leaking HTML stack traces on malformed JSON or runtime errors)
+app.use((err, req, res, _next) => {
+  const status = err && Number.isInteger(err.status) ? err.status : 500;
+  if (req.path.startsWith('/api/')) {
+    const message =
+      err instanceof SyntaxError && status === 400
+        ? 'Invalid JSON request body.'
+        : status >= 500
+          ? 'Internal server error.'
+          : err.message || 'Request failed.';
+    return res.status(status).json({ error: message });
+  }
+  return res.status(status).type('text/plain').send(status >= 500 ? 'Internal server error.' : 'Bad request.');
+});
+
+app.listen(PORT, HOST, () => {
+  console.log(`StayPilot running at http://${HOST}:${PORT}`);
+});

@@ -1,0 +1,6 @@
+{
+  "name": "StayPilot",
+  "description": "Manage hotels, hostels, rooms, beds, bookings, staff, and finances.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
