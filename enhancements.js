@@ -4499,6 +4499,228 @@
         btnGrid.appendChild(copyBtn);
         btnGrid.appendChild(scanNowBtn);
         body.appendChild(btnGrid);
+
+        // ---------- Automatic Email QR Pass (No Gmail Sign-In Needed) ----------
+        const emailBox = document.createElement('div');
+        emailBox.className = 'sp-qr-email-box';
+
+        const emailHead = document.createElement('div');
+        emailHead.className = 'sp-qr-email-head';
+        const emailTitle = document.createElement('div');
+        emailTitle.className = 'sp-qr-email-title';
+        emailTitle.textContent = 'Email QR Pass to Guest';
+        const emailSub = document.createElement('div');
+        emailSub.className = 'sp-qr-email-sub';
+        emailSub.textContent = 'Sends automatically as a styled boarding-pass email with the QR code embedded — no account sign-in needed.';
+        emailHead.appendChild(emailTitle);
+        emailHead.appendChild(emailSub);
+        emailBox.appendChild(emailHead);
+
+        const recipientRow = document.createElement('div');
+        recipientRow.className = 'sp-qr-email-row';
+        const emailInput = document.createElement('input');
+        emailInput.type = 'email';
+        emailInput.className = 'sp-qr-email-input';
+        emailInput.placeholder = 'guest@example.com';
+        emailInput.setAttribute('aria-label', 'Guest recipient email');
+        emailInput.value = (data.guest?.email || guestInfo.email || '').trim();
+
+        const previewBtn = document.createElement('button');
+        previewBtn.type = 'button';
+        previewBtn.className = 'sp-qr-btn sp-qr-email-preview-btn';
+        previewBtn.textContent = 'Preview Email';
+        recipientRow.appendChild(emailInput);
+        recipientRow.appendChild(previewBtn);
+        emailBox.appendChild(recipientRow);
+
+        const previewWrap = document.createElement('div');
+        previewWrap.className = 'sp-qr-email-preview-wrap';
+        previewWrap.hidden = true;
+        emailBox.appendChild(previewWrap);
+
+        const emailActionSlot = document.createElement('div');
+        emailActionSlot.className = 'sp-qr-email-actions';
+        emailBox.appendChild(emailActionSlot);
+
+        const emailStatus = document.createElement('div');
+        emailStatus.className = 'sp-qr-email-status';
+        emailStatus.hidden = true;
+        emailBox.appendChild(emailStatus);
+
+        const guestKey = String(data.guest?.id || guestInfo.id);
+        let sendingEmail = false;
+        let previewLoaded = false;
+        let emailConfigured = null;
+
+        function setEmailStatus(msg, kind) {
+          if (!msg) {
+            emailStatus.hidden = true;
+            emailStatus.textContent = '';
+            emailStatus.className = 'sp-qr-email-status';
+            return;
+          }
+          emailStatus.hidden = false;
+          emailStatus.className = `sp-qr-email-status${kind ? ` sp-qr-email-status--${kind}` : ''}`;
+          emailStatus.textContent = msg;
+        }
+
+        async function loadEmailPreview() {
+          previewWrap.textContent = '';
+          const loadingNote = document.createElement('div');
+          loadingNote.className = 'sp-qr-loading';
+          loadingNote.textContent = 'Building email preview…';
+          previewWrap.appendChild(loadingNote);
+          previewWrap.hidden = false;
+          previewBtn.textContent = 'Hide Preview';
+          try {
+            const authTok = getAuthToken();
+            const res = await fetch('/api/qr/email/preview', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(authTok ? { Authorization: `Bearer ${authTok}` } : {}),
+              },
+              body: JSON.stringify({
+                guestId: guestKey,
+                to: emailInput.value.trim(),
+              }),
+            });
+            const pData = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(pData.error || 'Could not load preview.');
+            previewLoaded = true;
+            previewWrap.textContent = '';
+            const subjBar = document.createElement('div');
+            subjBar.className = 'sp-qr-email-subject';
+            subjBar.textContent = `Subject: ${pData.subject || 'Your Express Check-In QR Pass'}`;
+            const frame = document.createElement('iframe');
+            frame.className = 'sp-qr-email-iframe';
+            frame.setAttribute('sandbox', '');
+            frame.setAttribute('title', 'Guest QR Pass Email Preview');
+            frame.srcdoc = String(pData.previewHtml || '');
+            previewWrap.appendChild(subjBar);
+            previewWrap.appendChild(frame);
+          } catch (err) {
+            previewWrap.textContent = '';
+            const eDiv = document.createElement('div');
+            eDiv.className = 'sp-qr-error';
+            eDiv.textContent = err instanceof Error ? err.message : 'Could not load preview.';
+            previewWrap.appendChild(eDiv);
+          }
+        }
+
+        previewBtn.addEventListener('click', () => {
+          if (!previewWrap.hidden) {
+            previewWrap.hidden = true;
+            previewBtn.textContent = 'Preview Email';
+            return;
+          }
+          if (previewLoaded && previewWrap.querySelector('iframe')) {
+            previewWrap.hidden = false;
+            previewBtn.textContent = 'Hide Preview';
+            return;
+          }
+          loadEmailPreview();
+        });
+
+        async function executeSendEmail(isAuto) {
+          const recipient = emailInput.value.trim();
+          if (!recipient || !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(recipient)) {
+            if (!isAuto) {
+              setEmailStatus('Please enter a valid guest email address first.', 'error');
+              emailInput.focus();
+            }
+            return;
+          }
+          sendingEmail = true;
+          setEmailStatus(isAuto ? `Sending styled pass automatically to ${recipient}…` : '', '');
+          renderEmailControls();
+          try {
+            const authTok = getAuthToken();
+            const res = await fetch('/api/qr/email/send', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(authTok ? { Authorization: `Bearer ${authTok}` } : {}),
+              },
+              body: JSON.stringify({
+                guestId: guestKey,
+                to: recipient,
+              }),
+            });
+            const sData = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              if (sData.code === 'EMAIL_NOT_CONFIGURED') {
+                emailConfigured = false;
+              }
+              throw new Error(sData.error || 'Could not send email.');
+            }
+            if (isAuto) {
+              window.__spAutoEmailedGuests = window.__spAutoEmailedGuests || new Set();
+              window.__spAutoEmailedGuests.add(guestKey);
+            }
+            setEmailStatus(
+              isAuto
+                ? `QR pass sent automatically to ${sData.to || recipient}!`
+                : `QR pass email sent to ${sData.to || recipient}!`,
+              'success'
+            );
+            showQrToast(`Pass emailed to ${sData.to || recipient}`);
+          } catch (err) {
+            setEmailStatus(err instanceof Error ? err.message : 'Could not send email.', 'error');
+          } finally {
+            sendingEmail = false;
+            renderEmailControls();
+          }
+        }
+
+        function renderEmailControls() {
+          emailActionSlot.textContent = '';
+          if (emailConfigured === false) {
+            const setupNote = document.createElement('div');
+            setupNote.className = 'sp-qr-email-note';
+            setupNote.textContent =
+              'To send automatically without connecting Gmail, add RESEND_API_KEY (and optional EMAIL_FROM) once in Settings → Secrets. Your styled email preview works right now.';
+            emailActionSlot.appendChild(setupNote);
+            return;
+          }
+          const sendBtn = document.createElement('button');
+          sendBtn.type = 'button';
+          sendBtn.className = 'sp-qr-btn sp-qr-btn--primary sp-qr-send-email-btn';
+          sendBtn.disabled = sendingEmail || emailConfigured === null;
+          sendBtn.textContent = sendingEmail
+            ? 'Sending…'
+            : emailConfigured === null
+              ? 'Checking email setup…'
+              : '✉ Send QR Pass Email';
+          sendBtn.addEventListener('click', () => executeSendEmail(false));
+          emailActionSlot.appendChild(sendBtn);
+        }
+
+        renderEmailControls();
+        if (isAutoNew && emailInput.value.trim()) {
+          loadEmailPreview();
+        }
+        body.appendChild(emailBox);
+
+        fetch('/api/qr/email/status', { cache: 'no-store' })
+          .then((r) => r.json())
+          .then((st) => {
+            emailConfigured = Boolean(st?.configured);
+            renderEmailControls();
+            window.__spAutoEmailedGuests = window.__spAutoEmailedGuests || new Set();
+            if (
+              emailConfigured &&
+              isAutoNew &&
+              emailInput.value.trim() &&
+              !window.__spAutoEmailedGuests.has(guestKey)
+            ) {
+              executeSendEmail(true);
+            }
+          })
+          .catch(() => {
+            emailConfigured = false;
+            renderEmailControls();
+          });
       })
       .catch((err) => {
         body.textContent = '';

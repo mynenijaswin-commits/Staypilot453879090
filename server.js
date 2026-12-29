@@ -520,6 +520,8 @@ async function supabaseFetch(pathname, accessToken) {
     },
   });
   if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    console.error('[Supabase GET Error]', res.status, pathname.split('?')[0], errText.slice(0, 200));
     const err = new Error(
       res.status === 401 || res.status === 403
         ? 'Session expired or access denied.'
@@ -598,7 +600,7 @@ async function resolveCallerContext(req) {
   }
 
   const profiles = await supabaseFetch(
-    `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=id,organization_id,full_name`,
+    `/rest/v1/profiles?id=eq.${encodeURIComponent(userId)}&select=*`,
     token
   ).catch(() => []);
   const profile = Array.isArray(profiles) ? profiles[0] : null;
@@ -606,14 +608,14 @@ async function resolveCallerContext(req) {
   let org = null;
   if (profile?.organization_id) {
     const orgs = await supabaseFetch(
-      `/rest/v1/organizations?id=eq.${encodeURIComponent(profile.organization_id)}&select=id,name,plan_key,owner_id`,
+      `/rest/v1/organizations?id=eq.${encodeURIComponent(profile.organization_id)}&select=*`,
       token
     ).catch(() => []);
     org = Array.isArray(orgs) ? orgs[0] : null;
   }
   if (!org) {
     const owned = await supabaseFetch(
-      `/rest/v1/organizations?owner_id=eq.${encodeURIComponent(userId)}&select=id,name,plan_key,owner_id&limit=1`,
+      `/rest/v1/organizations?owner_id=eq.${encodeURIComponent(userId)}&select=*&limit=1`,
       token
     ).catch(() => []);
     org = Array.isArray(owned) ? owned[0] : null;
@@ -1981,6 +1983,31 @@ function parsePassCode(raw) {
   return null;
 }
 
+async function fetchGuestById(encOrg, guestId, token, includeNotes = false) {
+  const encodedGuest = encodeURIComponent(guestId);
+  const notesSuffix = includeNotes ? ',notes' : '';
+  const selectAttempts = [
+    `id,first_name,last_name,email,phone,nationality,id_type,id_number${notesSuffix}`,
+    `id,first_name,last_name,email,phone,nationality${notesSuffix}`,
+    '*',
+  ];
+  let lastErr = null;
+  for (const sel of selectAttempts) {
+    try {
+      const rows = await supabaseFetch(
+        `/rest/v1/guests?organization_id=eq.${encOrg}&id=eq.${encodedGuest}&select=${sel}&limit=1`,
+        token
+      );
+      return Array.isArray(rows) ? rows[0] || null : null;
+    } catch (err) {
+      lastErr = err;
+      if (err?.status !== 400) throw err;
+    }
+  }
+  if (lastErr) throw lastErr;
+  return null;
+}
+
 app.use('/api/qr', enforceSameOrigin, qrRateLimiter, express.json({ limit: '32kb' }));
 
 app.get('/api/qr/guest/:guestId', async (req, res) => {
@@ -1995,11 +2022,7 @@ app.get('/api/qr/guest/:guestId', async (req, res) => {
       return res.status(400).json({ error: 'Invalid guest identifier.' });
     }
 
-    const rows = await supabaseFetch(
-      `/rest/v1/guests?organization_id=eq.${encodeURIComponent(ctx.orgId)}&id=eq.${encodeURIComponent(guestId)}&select=id,first_name,last_name,email,phone,nationality,id_type,id_number&limit=1`,
-      ctx.token
-    );
-    const guest = Array.isArray(rows) ? rows[0] : null;
+    const guest = await fetchGuestById(encodeURIComponent(ctx.orgId), guestId, ctx.token, false);
     if (!guest) {
       return res.status(404).json({ error: 'Guest not found in your organization.' });
     }
@@ -2030,7 +2053,8 @@ app.get('/api/qr/guest/:guestId', async (req, res) => {
       },
     });
   } catch (err) {
-    return res.status(safeHttpStatus(err.status, 401)).json({
+    console.error('[QR Generate Error]', err?.status, err?.code, err?.message);
+    return res.status(safeHttpStatus(err.status, 500)).json({
       error: err.message || 'Could not generate QR pass.',
       code: err.code || 'QR_GENERATE_ERROR',
     });
@@ -2070,30 +2094,24 @@ app.post('/api/qr/verify', async (req, res) => {
         });
       }
       sigVerified = parsed.sigValid;
-      const [gRows, bRows] = await Promise.all([
-        supabaseFetch(
-          `/rest/v1/guests?organization_id=eq.${encOrg}&id=eq.${encodeURIComponent(parsed.guestId)}&select=id,first_name,last_name,email,phone,nationality,id_type,id_number,notes&limit=1`,
-          ctx.token
-        ).catch(() => []),
+      const [gRow, bRows] = await Promise.all([
+        fetchGuestById(encOrg, parsed.guestId, ctx.token, true).catch(() => null),
         supabaseFetch(
           `/rest/v1/bookings?organization_id=eq.${encOrg}&guest_id=eq.${encodeURIComponent(parsed.guestId)}&order=check_in_date.desc&limit=10`,
           ctx.token
         ).catch(() => []),
       ]);
-      guest = Array.isArray(gRows) ? gRows[0] : null;
+      guest = gRow;
       bookings = Array.isArray(bRows) ? bRows : [];
     } else if (parsed.kind === 'guest_id') {
-      const [gRows, bRows] = await Promise.all([
-        supabaseFetch(
-          `/rest/v1/guests?organization_id=eq.${encOrg}&id=eq.${encodeURIComponent(parsed.guestId)}&select=id,first_name,last_name,email,phone,nationality,id_type,id_number,notes&limit=1`,
-          ctx.token
-        ).catch(() => []),
+      const [gRow, bRows] = await Promise.all([
+        fetchGuestById(encOrg, parsed.guestId, ctx.token, true).catch(() => null),
         supabaseFetch(
           `/rest/v1/bookings?organization_id=eq.${encOrg}&guest_id=eq.${encodeURIComponent(parsed.guestId)}&order=check_in_date.desc&limit=10`,
           ctx.token
         ).catch(() => []),
       ]);
-      guest = Array.isArray(gRows) ? gRows[0] : null;
+      guest = gRow;
       bookings = Array.isArray(bRows) ? bRows : [];
     } else if (parsed.kind === 'booking_ref') {
       const bRows = await supabaseFetch(
@@ -2103,11 +2121,7 @@ app.post('/api/qr/verify', async (req, res) => {
       bookings = Array.isArray(bRows) ? bRows : [];
       const firstGuestId = bookings[0]?.guest_id;
       if (firstGuestId) {
-        const gRows = await supabaseFetch(
-          `/rest/v1/guests?organization_id=eq.${encOrg}&id=eq.${encodeURIComponent(firstGuestId)}&select=id,first_name,last_name,email,phone,nationality,id_type,id_number,notes&limit=1`,
-          ctx.token
-        ).catch(() => []);
-        guest = Array.isArray(gRows) ? gRows[0] : null;
+        guest = await fetchGuestById(encOrg, firstGuestId, ctx.token, true).catch(() => null);
       }
     }
 
@@ -2122,7 +2136,7 @@ app.post('/api/qr/verify', async (req, res) => {
     const [propsRaw, roomsRaw, bedsRaw] = await Promise.all([
       supabaseFetch(`/rest/v1/properties?organization_id=eq.${encOrg}&select=id,name,currency`, ctx.token).catch(() => []),
       supabaseFetch(`/rest/v1/rooms?organization_id=eq.${encOrg}&select=id,room_number,name,status`, ctx.token).catch(() => []),
-      supabaseFetch(`/rest/v1/beds?organization_id=eq.${encOrg}&select=id,label,status`, ctx.token).catch(() => []),
+      supabaseFetch(`/rest/v1/beds?organization_id=eq.${encOrg}&select=id,bed_number,bunk_label,status`, ctx.token).catch(() => []),
     ]);
     const propMap = new Map((Array.isArray(propsRaw) ? propsRaw : []).map((p) => [p.id, p]));
     const roomMap = new Map((Array.isArray(roomsRaw) ? roomsRaw : []).map((r) => [r.id, r]));
@@ -2144,7 +2158,7 @@ app.post('/api/qr/verify', async (req, res) => {
         propertyName: prop?.name || 'Property',
         currency: prop?.currency || 'USD',
         roomLabel: room ? (room.room_number ? `Room ${room.room_number}` : room.name || 'Room') : '',
-        bedLabel: bed?.label || '',
+        bedLabel: bed ? [bed.bed_number, bed.bunk_label].filter(Boolean).join(' · ') || 'Bed' : '',
         totalPrice: total,
         paidAmount: paid,
         balanceDue: Math.max(0, round2(total - paid)),
@@ -2278,6 +2292,448 @@ app.post('/api/qr/checkin', async (req, res) => {
     return res.status(safeHttpStatus(err.status, 401)).json({
       error: err.message || 'Check-in failed. Please try again.',
       code: err.code || 'QR_CHECKIN_ERROR',
+    });
+  }
+});
+
+// ---------- Guest QR Pass Branded Email Preview & Gmail Send API ----------
+const EMAIL_RATE_LIMITER = createRateLimiter({ maxRequests: 25, windowMs: 60_000, prefix: 'qr-email' });
+
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sanitizeHeaderValue(value, maxLen = 160) {
+  return String(value ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
+function isValidEmailAddress(email) {
+  if (typeof email !== 'string') return false;
+  const trimmed = email.trim();
+  if (!trimmed || trimmed.length > 254) return false;
+  return /^[^\s@<>(),;:"\\]+@[^\s@<>(),;:"\\]+\.[^\s@<>(),;:"\\]{2,}$/.test(trimmed);
+}
+
+function formatFriendlyDate(raw) {
+  if (!raw) return '';
+  const d = new Date(raw.length === 10 ? `${raw}T12:00:00Z` : raw);
+  if (Number.isNaN(d.getTime())) return String(raw);
+  return d.toLocaleDateString('en-US', {
+    weekday: 'short',
+    month: 'short',
+    day: 'numeric',
+    year: 'numeric',
+    timeZone: 'UTC',
+  });
+}
+
+async function fetchUpcomingGuestBooking(encOrg, guestId, token) {
+  const rows = await supabaseFetch(
+    `/rest/v1/bookings?organization_id=eq.${encOrg}&guest_id=eq.${encodeURIComponent(guestId)}&order=check_in_date.desc&limit=5`,
+    token
+  ).catch(() => []);
+  const bookings = Array.isArray(rows) ? rows : [];
+  if (!bookings.length) return null;
+
+  const preferred =
+    bookings.find((b) => ['confirmed', 'pending', 'checked_in'].includes(String(b.status || '').toLowerCase())) ||
+    bookings[0];
+
+  const [propsRaw, roomsRaw, bedsRaw] = await Promise.all([
+    supabaseFetch(`/rest/v1/properties?organization_id=eq.${encOrg}&select=id,name,city,country,currency`, token).catch(() => []),
+    supabaseFetch(`/rest/v1/rooms?organization_id=eq.${encOrg}&select=id,room_number,name`, token).catch(() => []),
+    supabaseFetch(`/rest/v1/beds?organization_id=eq.${encOrg}&select=id,bed_number,bunk_label`, token).catch(() => []),
+  ]);
+  const prop = (Array.isArray(propsRaw) ? propsRaw : []).find((p) => p.id === preferred.property_id);
+  const room = (Array.isArray(roomsRaw) ? roomsRaw : []).find((r) => r.id === preferred.room_id);
+  const bed = (Array.isArray(bedsRaw) ? bedsRaw : []).find((b) => b.id === preferred.bed_id);
+
+  return {
+    reference: preferred.reference || '',
+    status: String(preferred.status || 'confirmed').toLowerCase(),
+    checkInDate: preferred.check_in_date || '',
+    checkOutDate: preferred.check_out_date || '',
+    nights: Number(preferred.nights) || 1,
+    propertyName: prop?.name || '',
+    propertyLocation: [prop?.city, prop?.country].filter(Boolean).join(', '),
+    roomLabel: room ? (room.room_number ? `Room ${room.room_number}` : room.name || '') : '',
+    bedLabel: bed ? [bed.bed_number, bed.bunk_label].filter(Boolean).join(' · ') : '',
+  };
+}
+
+function buildGuestPassEmailContent({ guest, orgName, shortCode, qrSrc, booking }) {
+  const firstName = String(guest.first_name || '').trim();
+  const fullName = [guest.first_name, guest.last_name].filter(Boolean).join(' ').trim() || 'Valued Guest';
+  const greetingName = firstName || fullName;
+  const safeOrg = escapeHtml(orgName || 'StayPilot');
+  const safeGuestName = escapeHtml(fullName);
+  const safeGreetingName = escapeHtml(greetingName);
+  const safeShortCode = escapeHtml(shortCode);
+  const safeProperty = escapeHtml(booking?.propertyName || orgName || 'StayPilot');
+  const safeLocation = escapeHtml(booking?.propertyLocation || '');
+  const safeRef = escapeHtml(booking?.reference || '');
+  const safeCheckIn = escapeHtml(formatFriendlyDate(booking?.checkInDate));
+  const safeCheckOut = escapeHtml(formatFriendlyDate(booking?.checkOutDate));
+  const safeNights = booking?.nights ? `${booking.nights} ${booking.nights === 1 ? 'Night' : 'Nights'}` : '';
+  const unitLabel = [booking?.roomLabel, booking?.bedLabel].filter(Boolean).join(' · ');
+  const safeUnit = escapeHtml(unitLabel);
+  const subject = booking?.propertyName
+    ? `Your Check-In QR Pass · ${booking.propertyName}${booking.reference ? ` (${booking.reference})` : ''}`
+    : `Your Express Check-In QR Pass · ${orgName || 'StayPilot'}`;
+
+  const stayDetailsHtml = booking
+    ? `
+      <tr>
+        <td style="padding:0 28px 24px 28px;">
+          <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:14px;overflow:hidden;">
+            <tr>
+              <td colspan="2" style="padding:12px 18px;border-bottom:1px solid #e2e8f0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:11px;font-weight:700;letter-spacing:0.12em;text-transform:uppercase;color:#475569;">
+                Reservation Details
+              </td>
+            </tr>
+            <tr>
+              <td style="padding:14px 18px 8px 18px;width:50%;vertical-align:top;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+                <div style="font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:3px;">Property</div>
+                <div style="font-size:14px;font-weight:700;color:#0f172a;">${safeProperty}</div>
+                ${safeLocation ? `<div style="font-size:12px;color:#64748b;margin-top:2px;">${safeLocation}</div>` : ''}
+              </td>
+              <td style="padding:14px 18px 8px 18px;width:50%;vertical-align:top;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+                <div style="font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:3px;">Confirmation</div>
+                <div style="font-size:14px;font-weight:700;color:#0f766e;font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;">${safeRef || safeShortCode}</div>
+                ${safeUnit ? `<div style="font-size:12px;color:#475569;margin-top:2px;">${safeUnit}</div>` : ''}
+              </td>
+            </tr>
+            ${
+              safeCheckIn || safeCheckOut
+                ? `<tr>
+              <td style="padding:8px 18px 16px 18px;width:50%;vertical-align:top;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+                <div style="font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:3px;">Check-in</div>
+                <div style="font-size:14px;font-weight:600;color:#0f172a;">${safeCheckIn || '—'}</div>
+              </td>
+              <td style="padding:8px 18px 16px 18px;width:50%;vertical-align:top;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+                <div style="font-size:11px;color:#64748b;text-transform:uppercase;letter-spacing:0.06em;margin-bottom:3px;">Check-out${safeNights ? ` · ${escapeHtml(safeNights)}` : ''}</div>
+                <div style="font-size:14px;font-weight:600;color:#0f172a;">${safeCheckOut || '—'}</div>
+              </td>
+            </tr>`
+                : ''
+            }
+          </table>
+        </td>
+      </tr>`
+    : '';
+
+  const html = `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1.0" />
+  <title>${escapeHtml(subject)}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#eef2f7;-webkit-font-smoothing:antialiased;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="background-color:#eef2f7;padding:28px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:560px;background-color:#ffffff;border-radius:22px;overflow:hidden;border:1px solid #dde4ee;box-shadow:0 20px 50px -24px rgba(11,25,44,0.28);">
+          <!-- Luxury accent ribbon -->
+          <tr>
+            <td style="height:5px;line-height:5px;font-size:0;background:#0d9488;background-image:linear-gradient(90deg,#0d9488 0%,#0284c7 52%,#6366f1 100%);">&nbsp;</td>
+          </tr>
+          <!-- Deep navy header -->
+          <tr>
+            <td style="background:#0b192c;background-image:linear-gradient(145deg,#0b192c 0%,#122b4a 65%,#0f3554 100%);padding:30px 28px 26px 28px;text-align:center;">
+              <div style="display:inline-block;padding:5px 14px;border-radius:999px;background:rgba(45,212,191,0.14);border:1px solid rgba(45,212,191,0.34);font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:10px;font-weight:700;letter-spacing:0.16em;text-transform:uppercase;color:#5eead4;margin-bottom:12px;">
+                Express Check-In Pass
+              </div>
+              <h1 style="margin:0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:24px;line-height:1.25;font-weight:800;letter-spacing:-0.02em;color:#ffffff;">
+                ${safeOrg}
+              </h1>
+              <p style="margin:8px 0 0 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:13px;line-height:1.5;color:#cbd5e1;">
+                Your personalized digital arrival pass is ready
+              </p>
+            </td>
+          </tr>
+          <!-- Greeting -->
+          <tr>
+            <td style="padding:28px 28px 18px 28px;text-align:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+              <h2 style="margin:0 0 8px 0;font-size:20px;font-weight:700;color:#0f172a;letter-spacing:-0.015em;">
+                We look forward to welcoming you, ${safeGreetingName}
+              </h2>
+              <p style="margin:0;font-size:14px;line-height:1.6;color:#475569;">
+                Present the QR pass below at the front desk when you arrive for smooth, instant check-in.
+              </p>
+            </td>
+          </tr>
+          <!-- Digital Boarding Pass QR Card -->
+          <tr>
+            <td style="padding:0 28px 24px 28px;" align="center">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="max-width:340px;background:#ffffff;border:1.5px dashed #cbd5e1;border-radius:20px;">
+                <tr>
+                  <td style="padding:22px 22px 18px 22px;text-align:center;">
+                    <div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:10px;font-weight:700;letter-spacing:0.14em;text-transform:uppercase;color:#0f766e;margin-bottom:14px;">
+                      Scan at Front Desk
+                    </div>
+                    <table role="presentation" cellspacing="0" cellpadding="0" border="0" align="center" style="background:#ffffff;border:1px solid #e2e8f0;border-radius:16px;padding:10px;margin:0 auto;">
+                      <tr>
+                        <td align="center" style="line-height:0;">
+                          <img src="${qrSrc}" width="212" height="212" alt="Check-In QR Code for ${safeGuestName}" style="display:block;width:212px;height:212px;border:0;border-radius:10px;" />
+                        </td>
+                      </tr>
+                    </table>
+                    <div style="margin-top:16px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;font-size:14px;font-weight:700;color:#0f172a;">
+                      ${safeGuestName}
+                    </div>
+                    <div style="margin-top:10px;display:inline-block;padding:6px 14px;border-radius:999px;background:#0b192c;color:#5eead4;font-family:'SFMono-Regular',Consolas,'Liberation Mono',Menlo,monospace;font-size:13px;font-weight:700;letter-spacing:0.12em;">
+                      ${safeShortCode}
+                    </div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          ${stayDetailsHtml}
+          <!-- 3-step arrival guide -->
+          <tr>
+            <td style="padding:0 28px 28px 28px;">
+              <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0" style="border-top:1px solid #e2e8f0;padding-top:20px;">
+                <tr>
+                  <td style="padding-top:18px;width:33.33%;text-align:center;vertical-align:top;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;padding-right:6px;">
+                    <div style="display:inline-block;width:26px;height:26px;line-height:26px;border-radius:999px;background:#ccfbf1;color:#0f766e;font-size:12px;font-weight:800;margin-bottom:6px;">1</div>
+                    <div style="font-size:12px;font-weight:700;color:#0f172a;">Save this pass</div>
+                    <div style="font-size:11px;color:#64748b;margin-top:2px;line-height:1.4;">Keep this email handy or screenshot the code</div>
+                  </td>
+                  <td style="padding-top:18px;width:33.33%;text-align:center;vertical-align:top;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;padding-left:3px;padding-right:3px;">
+                    <div style="display:inline-block;width:26px;height:26px;line-height:26px;border-radius:999px;background:#e0f2fe;color:#0369a1;font-size:12px;font-weight:800;margin-bottom:6px;">2</div>
+                    <div style="font-size:12px;font-weight:700;color:#0f172a;">Show on arrival</div>
+                    <div style="font-size:11px;color:#64748b;margin-top:2px;line-height:1.4;">Our desk team scans it in seconds</div>
+                  </td>
+                  <td style="padding-top:18px;width:33.33%;text-align:center;vertical-align:top;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;padding-left:6px;">
+                    <div style="display:inline-block;width:26px;height:26px;line-height:26px;border-radius:999px;background:#e0e7ff;color:#4338ca;font-size:12px;font-weight:800;margin-bottom:6px;">3</div>
+                    <div style="font-size:12px;font-weight:700;color:#0f172a;">Enjoy your stay</div>
+                    <div style="font-size:11px;color:#64748b;margin-top:2px;line-height:1.4;">Head straight to your room or bed</div>
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <!-- Footer -->
+          <tr>
+            <td style="background:#f8fafc;border-top:1px solid #e2e8f0;padding:18px 28px;text-align:center;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;">
+              <p style="margin:0;font-size:11.5px;line-height:1.5;color:#64748b;">
+                Sent by <strong style="color:#334155;">${safeOrg}</strong> via StayPilot.<br />
+                Please keep this pass private — it is linked to your guest profile.
+              </p>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  const textLines = [
+    `${orgName || 'StayPilot'} — Express Check-In Pass`,
+    '',
+    `Hi ${greetingName},`,
+    '',
+    'Your digital check-in QR pass is attached and displayed above. Present it at the front desk when you arrive for express check-in.',
+    '',
+    `Pass Code: ${shortCode}`,
+  ];
+  if (booking) {
+    textLines.push('');
+    textLines.push('Reservation Details:');
+    if (booking.propertyName) textLines.push(`- Property: ${booking.propertyName}`);
+    if (booking.reference) textLines.push(`- Reference: ${booking.reference}`);
+    if (booking.checkInDate) textLines.push(`- Check-in: ${formatFriendlyDate(booking.checkInDate)}`);
+    if (booking.checkOutDate) textLines.push(`- Check-out: ${formatFriendlyDate(booking.checkOutDate)}`);
+    if (unitLabel) textLines.push(`- Room/Bed: ${unitLabel}`);
+  }
+  textLines.push('', 'We look forward to welcoming you!');
+
+  return { subject, html, text: textLines.join('\n') };
+}
+
+function getEmailSenderConfig() {
+  const apiKey = String(process.env.RESEND_API_KEY || '').trim();
+  const rawFrom = String(process.env.EMAIL_FROM || '').trim();
+  const from = rawFrom || 'StayPilot <onboarding@resend.dev>';
+  return { apiKey, from, configured: Boolean(apiKey) };
+}
+
+app.get('/api/qr/email/status', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const cfg = getEmailSenderConfig();
+  return res.json({
+    configured: cfg.configured,
+    from: cfg.configured ? cfg.from : null,
+  });
+});
+
+app.post('/api/qr/email/preview', EMAIL_RATE_LIMITER, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+    if (ctx.orgId.startsWith('user:')) {
+      return res.status(400).json({ error: 'No organization found for this account yet.' });
+    }
+    const guestId = String(req.body?.guestId || '').trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(guestId)) {
+      return res.status(400).json({ error: 'Invalid guest identifier.' });
+    }
+    const encOrg = encodeURIComponent(ctx.orgId);
+    const guest = await fetchGuestById(encOrg, guestId, ctx.token, false);
+    if (!guest) {
+      return res.status(404).json({ error: 'Guest not found in your organization.' });
+    }
+    const passCode = createGuestPassCode(guest.id, ctx.orgId);
+    const shortCode = `SP-${String(guest.id).slice(0, 8).toUpperCase()}`;
+    const [qrDataUrl, booking] = await Promise.all([
+      QRCode.toDataURL(passCode, {
+        width: 512,
+        margin: 2,
+        errorCorrectionLevel: 'H',
+        color: { dark: '#0b192c', light: '#ffffff' },
+      }),
+      fetchUpcomingGuestBooking(encOrg, guest.id, ctx.token),
+    ]);
+    const emailContent = buildGuestPassEmailContent({
+      guest,
+      orgName: ctx.orgName,
+      shortCode,
+      qrSrc: qrDataUrl,
+      booking,
+    });
+    return res.json({
+      to: String(req.body?.to || guest.email || '').trim(),
+      subject: emailContent.subject,
+      previewHtml: emailContent.html,
+      shortCode,
+      hasBooking: Boolean(booking),
+    });
+  } catch (err) {
+    console.error('[QR Email Preview Error]', err?.status, err?.code, err?.message);
+    return res.status(safeHttpStatus(err.status, 500)).json({
+      error: err.message || 'Could not build email preview.',
+    });
+  }
+});
+
+app.post('/api/qr/email/send', EMAIL_RATE_LIMITER, async (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const ctx = await resolveCallerContext(req);
+    if (ctx.orgId.startsWith('user:')) {
+      return res.status(400).json({ error: 'No organization found for this account yet.' });
+    }
+    const emailCfg = getEmailSenderConfig();
+    if (!emailCfg.configured) {
+      return res.status(503).json({
+        error: 'Automatic email sending is not configured yet. Add RESEND_API_KEY in Settings > Secrets to send passes automatically with no sign-in.',
+        code: 'EMAIL_NOT_CONFIGURED',
+      });
+    }
+    const guestId = String(req.body?.guestId || '').trim();
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(guestId)) {
+      return res.status(400).json({ error: 'Invalid guest identifier.' });
+    }
+    const encOrg = encodeURIComponent(ctx.orgId);
+    const guest = await fetchGuestById(encOrg, guestId, ctx.token, false);
+    if (!guest) {
+      return res.status(404).json({ error: 'Guest not found in your organization.' });
+    }
+
+    const recipient = String(req.body?.to || guest.email || '').trim();
+    if (!isValidEmailAddress(recipient)) {
+      return res.status(400).json({
+        error: 'Please enter a valid guest email address before sending.',
+        code: 'INVALID_EMAIL',
+      });
+    }
+
+    const passCode = createGuestPassCode(guest.id, ctx.orgId);
+    const shortCode = `SP-${String(guest.id).slice(0, 8).toUpperCase()}`;
+    const [qrPngBuffer, booking] = await Promise.all([
+      QRCode.toBuffer(passCode, {
+        type: 'png',
+        width: 512,
+        margin: 2,
+        errorCorrectionLevel: 'H',
+        color: { dark: '#0b192c', light: '#ffffff' },
+      }),
+      fetchUpcomingGuestBooking(encOrg, guest.id, ctx.token),
+    ]);
+
+    const emailContent = buildGuestPassEmailContent({
+      guest,
+      orgName: ctx.orgName,
+      shortCode,
+      qrSrc: 'cid:staypilot-qr-pass',
+      booking,
+    });
+
+    const fromDisplay = sanitizeHeaderValue(
+      process.env.EMAIL_FROM
+        ? emailCfg.from
+        : `${ctx.orgName || 'StayPilot'} <onboarding@resend.dev>`,
+      180
+    );
+
+    const resendRes = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      signal: AbortSignal.timeout(15000),
+      headers: {
+        Authorization: `Bearer ${emailCfg.apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        from: fromDisplay,
+        to: [recipient],
+        subject: sanitizeHeaderValue(emailContent.subject, 180),
+        html: emailContent.html,
+        text: emailContent.text,
+        attachments: [
+          {
+            filename: 'staypilot-qr-pass.png',
+            content: qrPngBuffer.toString('base64'),
+            content_id: 'staypilot-qr-pass',
+          },
+        ],
+      }),
+    });
+
+    if (!resendRes.ok) {
+      const errBody = await resendRes.json().catch(() => ({}));
+      const errMsg = String(errBody?.message || errBody?.error?.message || '').trim();
+      console.error('[Resend Send Error]', resendRes.status, errMsg.slice(0, 200));
+      return res.status(safeHttpStatus(resendRes.status, 502)).json({
+        error: errMsg
+          ? `Could not send email: ${errMsg}`
+          : 'Email service could not send this pass right now. Please try again.',
+      });
+    }
+
+    const sentData = await resendRes.json().catch(() => ({}));
+    return res.json({
+      ok: true,
+      to: recipient,
+      subject: emailContent.subject,
+      messageId: sentData.id || '',
+      shortCode,
+    });
+  } catch (err) {
+    console.error('[QR Email Send Error]', err?.status, err?.code, err?.message);
+    return res.status(safeHttpStatus(err.status, 500)).json({
+      error: err.message || 'Could not send QR pass email.',
     });
   }
 });
